@@ -10,6 +10,7 @@
 
 pub mod artifacts;
 pub mod os_update;
+pub mod swupdate;
 
 /// SHA-256 of an artifact's bytes.
 pub type Digest = [u8; 32];

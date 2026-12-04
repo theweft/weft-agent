@@ -359,4 +359,17 @@ A broken update must not need outside help to recover (weft-design docs/24 §3.6
 <<<
 SATISFIES: SYS-050
 
+[REQUIREMENT]
+UID: AGT-023
+STATUS: Active
+VERIFICATION: Test
+TITLE: SWUpdate backend on U-Boot
+STATEMENT: >>>
+The SWUpdate backend shall write only the inactive slot (`swupdate -i <artifact> -m -e <selection>`, with `-k <key>` when configured), refuse to write while an update is armed or under test, arm by setting the slot, update state and boot counter variables in one environment write, confirm by clearing them, and reject by setting the boot counter to its limit. Bootloader variable names and values shall be restricted to a safe character set.
+<<<
+RATIONALE: >>>
+SWUpdate does the writing; weft owns when the new slot is armed, so activation gates hold (weft-design docs/24 §3.4).
+<<<
+SATISFIES: SYS-050, SYS-051
+
 [[/SECTION]]
