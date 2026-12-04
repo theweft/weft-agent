@@ -66,3 +66,9 @@ vm-interactive:
 
 # Everything CI checks (the VM test runs as its own CI job).
 ci: fmt-check clippy test targets deny licenses typos doc requirements
+
+# Static device binary (musl, linked with the bundled rust-lld): `just device-binary riscv64gc`.
+device-binary arch="riscv64gc":
+    RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static" \
+      cargo build --locked --release -p weft-agent --target {{arch}}-unknown-linux-musl
+    @echo target/{{arch}}-unknown-linux-musl/release/weft-agent

@@ -3,5 +3,6 @@
 channel = "1.99.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
-# Linux device and gateway targets (see `just targets`).
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"]
+# Linux device and gateway targets (see `just targets`); musl for static device binaries
+# (`just device-binary`).
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu", "riscv64gc-unknown-linux-musl"]
