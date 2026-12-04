@@ -20,6 +20,7 @@ weft-verifier.workspace = true
 weft-transport.workspace = true
 weft-sync.workspace = true
 weft-decider.workspace = true
+weft-executor.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 serde_json.workspace = true
 clap.workspace = true

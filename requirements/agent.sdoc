@@ -372,4 +372,17 @@ SWUpdate does the writing; weft owns when the new slot is armed, so activation g
 <<<
 SATISFIES: SYS-050, SYS-051
 
+[REQUIREMENT]
+UID: AGT-024
+STATUS: Active
+VERIFICATION: Test
+TITLE: OS updates in the executor process
+STATEMENT: >>>
+When an OS component is configured, the executor shall install that component's artifacts through the OS updater: it shall take the artifact from the configured source directories only if its SHA-256 matches, report an instruction that triggered a reboot as not yet executed, resume an interrupted update when it starts (health check of the listed systemd units and command within the timeout, then confirm or reject and reboot), and pass every other instruction to the L1 hooks.
+<<<
+RATIONALE: >>>
+The decider and its instruction protocol stay unchanged; OS updates and their reboots are the executor's business (weft-design docs/24 §3.1, §3.6).
+<<<
+SATISFIES: SYS-003, SYS-050
+
 [[/SECTION]]

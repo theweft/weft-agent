@@ -18,6 +18,8 @@ pub mod ipc;
 mod json;
 pub mod keys;
 pub mod offline;
+#[cfg(unix)]
+pub mod os;
 pub mod storage;
 
 use tokio::sync::mpsc;

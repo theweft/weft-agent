@@ -662,6 +662,7 @@ dependencies = [
  "tokio",
  "turmoil",
  "weft-decider",
+ "weft-executor",
  "weft-sync",
  "weft-transport",
  "weft-verifier",

@@ -106,6 +106,63 @@ struct ExecutorArgs {
     /// Command that installs an artifact (env: WEFT_COMPONENT, WEFT_ARTIFACT = SHA-256 hex).
     #[arg(long, env = "WEFT_ON_INSTALL")]
     on_install: Option<String>,
+    #[command(flatten)]
+    os: OsArgs,
+}
+
+/// OS updates through SWUpdate on U-Boot A/B (weft-design docs/24). Off unless --os-component
+/// is set.
+#[derive(Args)]
+struct OsArgs {
+    /// Component name whose installs are OS images (e.g. os).
+    #[arg(long, env = "WEFT_OS_COMPONENT")]
+    os_component: Option<String>,
+    /// Directory for the update state and the artifact store.
+    #[arg(
+        long,
+        env = "WEFT_OS_STATE_DIR",
+        default_value = "/var/lib/weft/executor"
+    )]
+    os_state_dir: PathBuf,
+    /// Directory to take artifacts from (repeatable), e.g. <inbox>/artifacts.
+    #[arg(
+        long = "artifact-source",
+        env = "WEFT_ARTIFACT_SOURCES",
+        value_delimiter = ','
+    )]
+    artifact_sources: Vec<PathBuf>,
+    /// Largest artifact in bytes.
+    #[arg(long, env = "WEFT_ARTIFACT_MAX", default_value_t = 4 << 30)]
+    artifact_max: u64,
+    /// The swupdate binary.
+    #[arg(long, env = "WEFT_SWUPDATE", default_value = "/usr/bin/swupdate")]
+    swupdate: PathBuf,
+    /// Public key for SWUpdate's own signature check (-k).
+    #[arg(long, env = "WEFT_SWUPDATE_KEY")]
+    swupdate_key: Option<PathBuf>,
+    /// SWUpdate selections (-e) that write slot a and slot b.
+    #[arg(long, env = "WEFT_SWUPDATE_SELECTIONS", value_delimiter = ',', num_args = 2,
+          default_values = ["stable,copy1", "stable,copy2"])]
+    swupdate_selections: Vec<String>,
+    /// libubootenv's fw_printenv.
+    #[arg(long, env = "WEFT_FW_PRINTENV", default_value = "/usr/bin/fw_printenv")]
+    fw_printenv: PathBuf,
+    /// libubootenv's fw_setenv.
+    #[arg(long, env = "WEFT_FW_SETENV", default_value = "/usr/bin/fw_setenv")]
+    fw_setenv: PathBuf,
+    /// Run with sh -c to reboot.
+    #[arg(long, env = "WEFT_REBOOT_COMMAND", default_value = "systemctl reboot")]
+    reboot_command: String,
+    /// systemd unit that must be active after an update (repeatable).
+    #[arg(long = "health-unit", env = "WEFT_HEALTH_UNITS", value_delimiter = ',')]
+    health_units: Vec<String>,
+    /// Command (sh -c) that must succeed after an update.
+    #[arg(long, env = "WEFT_HEALTH_COMMAND")]
+    health_command: Option<String>,
+    /// Seconds the health check may take.
+    #[arg(long, env = "WEFT_HEALTH_TIMEOUT",
+          default_value_t = weft_agent::os::DEFAULT_HEALTH_TIMEOUT.as_secs())]
+    health_timeout: u64,
 }
 
 impl ExecutorArgs {
@@ -115,6 +172,76 @@ impl ExecutorArgs {
             on_config: self.on_config.clone(),
             on_install: self.on_install.clone(),
         }
+    }
+
+    /// The hooks plus OS updates when configured, with an interrupted update resumed.
+    #[cfg(unix)]
+    fn build(&self) -> Result<weft_agent::os::AgentExecutor, String> {
+        use weft_agent::os::{AgentExecutor, OsComponent, SystemdHost};
+        use weft_executor::artifacts::{ArtifactStore, HostFs};
+        use weft_executor::os_update::OsUpdater;
+        use weft_executor::swupdate::{Swupdate, SwupdateConfig, UBootEnv};
+
+        let os = match &self.os.os_component {
+            None => None,
+            Some(name) => {
+                let o = &self.os;
+                let artifacts_dir = o.os_state_dir.join("artifacts");
+                std::fs::create_dir_all(&artifacts_dir)
+                    .map_err(|e| format!("{}: {e}", artifacts_dir.display()))?;
+                let [a, b] = <[String; 2]>::try_from(o.swupdate_selections.clone())
+                    .map_err(|_| "--swupdate-selections needs two values".to_string())?;
+                let backend = Swupdate::new(
+                    SwupdateConfig {
+                        swupdate: o.swupdate.clone(),
+                        public_key: o.swupdate_key.clone(),
+                        selection: [a, b],
+                        default_bootlimit: 3,
+                    },
+                    UBootEnv {
+                        printenv: o.fw_printenv.clone(),
+                        setenv: o.fw_setenv.clone(),
+                        scratch: o.os_state_dir.clone(),
+                    },
+                );
+                let host = SystemdHost {
+                    reboot_command: o.reboot_command.clone(),
+                    units: o.health_units.clone(),
+                    command: o.health_command.clone(),
+                    timeout: Duration::from_secs(o.health_timeout),
+                };
+                let updater = OsUpdater::open(
+                    HostFs,
+                    o.os_state_dir.join("os-update"),
+                    ArtifactStore::new(HostFs, artifacts_dir, o.artifact_max),
+                    backend,
+                    host,
+                )
+                .map_err(|e| e.0)?;
+                Some(OsComponent {
+                    name: name.clone(),
+                    updater,
+                    sources: o.artifact_sources.clone(),
+                    max_size: o.artifact_max,
+                })
+            }
+        };
+        let mut executor = AgentExecutor {
+            hooks: self.hooks(),
+            os,
+        };
+        executor
+            .resume()
+            .map_err(|e| format!("resuming the OS update: {}", e.0))?;
+        Ok(executor)
+    }
+
+    #[cfg(not(unix))]
+    fn build(&self) -> Result<HookExecutor, String> {
+        if self.os.os_component.is_some() {
+            return Err("OS updates need a Unix system".into());
+        }
+        Ok(self.hooks())
     }
 }
 
@@ -185,7 +312,7 @@ fn decide(args: &DeciderArgs, executor: impl Executor) -> Result<(), String> {
 /// @relation(AGT-018, scope=function)
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Run { decider, executor } => decide(&decider, executor.hooks()),
+        Command::Run { decider, executor } => decide(&decider, executor.build()?),
         #[cfg(unix)]
         Command::Decider {
             decider,
@@ -198,10 +325,12 @@ fn run(cli: Cli) -> Result<(), String> {
         ),
         #[cfg(unix)]
         Command::Executor { executor, socket } => {
+            // Resume first: after a reboot into a new slot this runs the health check.
+            let mut executor = executor.build()?;
             let listener =
                 weft_agent::ipc::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
             println!("executor listening on {}", socket.display());
-            weft_agent::ipc::serve(&listener, &mut executor.hooks()).map_err(|e| e.to_string())
+            weft_agent::ipc::serve(&listener, &mut executor).map_err(|e| e.to_string())
         }
         #[cfg(not(unix))]
         Command::Decider { .. } | Command::Executor { .. } => {
