@@ -316,3 +316,47 @@ Restarts of either process must not lose or duplicate recorded results.
 SATISFIES: SYS-006, SYS-008
 
 [[/SECTION]]
+
+[[SECTION]]
+TITLE: OS updates (L2)
+
+[REQUIREMENT]
+UID: AGT-020
+STATUS: Active
+VERIFICATION: Test
+TITLE: Content-addressed artifact store
+STATEMENT: >>>
+The executor shall keep artifacts by SHA-256 digest, written atomically; it shall refuse bytes that do not match the expected digest, artifacts over the configured size and artifacts that do not fit in the free space (before writing anything), and shall check the digest again before use, removing a damaged file.
+<<<
+RATIONALE: >>>
+The source of an artifact needs no trust, and a file damaged or changed after it was stored is never installed (weft-design docs/24 §3.2).
+<<<
+SATISFIES: SYS-006
+
+[REQUIREMENT]
+UID: AGT-021
+STATUS: Active
+VERIFICATION: Test
+TITLE: Persisted install phases
+STATEMENT: >>>
+An OS update shall move through installing, installed, activating, testing and confirmed, or end failed or rolled back; each phase shall be saved durably before the action it announces. Writing the inactive slot and arming it for the next boot shall be separate steps, so a power cut before activation does not boot the new image. An artifact that failed or was rolled back on this device shall not be installed again.
+<<<
+RATIONALE: >>>
+After a power cut the executor knows what it may have been doing (weft-design docs/24 §3.3).
+<<<
+SATISFIES: SYS-007, SYS-051
+
+[REQUIREMENT]
+UID: AGT-022
+STATUS: Active
+VERIFICATION: Test
+TITLE: Confirm only after a health check, otherwise roll back
+STATEMENT: >>>
+After booting a new slot, the executor shall confirm it only after its health check passed; on a failed check it shall reject the slot and reboot. An image that never lets weft run shall end rolled back through the bootloader's boot counter. Every outcome shall hold across power cuts at any filesystem operation.
+<<<
+RATIONALE: >>>
+A broken update must not need outside help to recover (weft-design docs/24 §3.6).
+<<<
+SATISFIES: SYS-050
+
+[[/SECTION]]

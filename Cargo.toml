@@ -16,6 +16,7 @@ weft-verifier = { version = "=0.0.3", path = "../weft-verifier" }
 weft-transport = { version = "=0.0.1", path = "crates/weft-transport" }
 weft-sync = { version = "=0.0.1", path = "crates/weft-sync" }
 weft-decider = { version = "=0.0.1", path = "crates/weft-decider" }
+weft-executor = { version = "=0.0.1", path = "crates/weft-executor" }
 tokio = { version = "=1.53.2", default-features = false }
 turmoil = { version = "=0.7.2" }
 ed25519-dalek = { version = "=3.0.0", default-features = false }

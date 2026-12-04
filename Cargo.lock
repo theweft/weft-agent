@@ -678,6 +678,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-executor"
+version = "0.0.1"
+dependencies = [
+ "tokio",
+ "turmoil",
+ "weft-decider",
+ "weft-verifier",
+]
+
+[[package]]
 name = "weft-sync"
 version = "0.0.1"
 dependencies = [

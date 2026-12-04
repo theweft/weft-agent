@@ -1,0 +1,22 @@
+[package]
+name = "weft-executor"
+description = "weft executor: artifact store and OS updates with confirm or roll back (weft-design docs/24)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+weft-verifier.workspace = true
+weft-decider.workspace = true
+
+[dev-dependencies]
+turmoil = { workspace = true, features = ["unstable-fs"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[lints]
+workspace = true
