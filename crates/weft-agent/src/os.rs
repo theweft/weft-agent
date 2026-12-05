@@ -59,6 +59,29 @@ fn sh(command: &str) -> Result<(), String> {
     }
 }
 
+/// Runs `command` with `/bin/sh -c` and kills it at `deadline`. No `timeout` binary: small
+/// images (`BusyBox` without the applet) do not have one.
+fn sh_until(command: &str, deadline: Instant) -> Result<(), String> {
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .spawn()
+        .map_err(|e| format!("`{command}`: {e}"))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("`{command}` failed: {status}")),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`{command}` did not finish in time"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("`{command}`: {e}")),
+        }
+    }
+}
+
 impl Host for SystemdHost {
     fn reboot(&mut self) {
         if let Err(e) = sh(&self.reboot_command) {
@@ -91,13 +114,7 @@ impl Host for SystemdHost {
             }
         }
         if let Some(command) = &self.command {
-            sh(&format!(
-                "timeout {} {command}",
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .max(1)
-            ))?;
+            sh_until(command, deadline)?;
         }
         Ok(())
     }

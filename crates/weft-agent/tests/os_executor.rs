@@ -230,3 +230,23 @@ fn other_components_use_the_hooks_and_missing_artifacts_are_reported() {
     assert!(error.0.contains("not found"), "{error:?}");
     assert!(exec.os.as_ref().unwrap().updater.record("os").is_none());
 }
+
+/// The health command runs without a `timeout` binary and is stopped at the deadline.
+/// @relation(AGT-024, scope=function)
+#[test]
+fn the_health_command_is_bounded_without_a_timeout_binary() {
+    let mut host = SystemdHost {
+        reboot_command: "true".into(),
+        units: Vec::new(),
+        command: Some("sleep 30".into()),
+        timeout: Duration::from_millis(300),
+    };
+    let started = std::time::Instant::now();
+    let error = weft_executor::os_update::Host::health_check(&mut host).unwrap_err();
+    assert!(error.contains("did not finish in time"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    host.command = Some("exit 3".into());
+    host.timeout = Duration::from_secs(5);
+    let error = weft_executor::os_update::Host::health_check(&mut host).unwrap_err();
+    assert!(error.contains("failed"), "{error}");
+}
