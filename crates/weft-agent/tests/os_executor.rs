@@ -55,7 +55,7 @@ fn device(name: &str) -> PathBuf {
         &bin,
         "fw_setenv",
         &format!(
-            r#"awk 'NR==FNR {{ if (NF >= 2) set[$1] = $2; else del[$1] = 1; next }}
+            r#"awk 'NR==FNR {{ i = index($0, "="); if (i == 0) next; n = substr($0, 1, i - 1); v = substr($0, i + 1); if (v == "") del[n] = 1; else set[n] = v; next }}
      {{ split($0, kv, "="); if ((kv[1] in set) || (kv[1] in del)) next; print }}
      END {{ for (n in set) print n "=" set[n] }}' "$2" '{e}' > '{e}.tmp' && mv '{e}.tmp' '{e}'
 "#,

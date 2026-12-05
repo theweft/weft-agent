@@ -59,7 +59,7 @@ impl Device {
             format!(
                 r#"set -e
 [ "$1" = "-s" ] || exit 2
-awk 'NR==FNR {{ if (NF >= 2) set[$1] = $2; else del[$1] = 1; next }}
+awk 'NR==FNR {{ i = index($0, "="); if (i == 0) next; n = substr($0, 1, i - 1); v = substr($0, i + 1); if (v == "") del[n] = 1; else set[n] = v; next }}
      {{ split($0, kv, "="); if ((kv[1] in set) || (kv[1] in del)) next; print }}
      END {{ for (n in set) print n "=" set[n] }}' "$2" '{env}' > '{env}.tmp'
 mv '{env}.tmp' '{env}'
@@ -322,4 +322,19 @@ fn free_space_comes_from_posix_df() {
     // And the real thing, on this machine.
     let free = weft_executor::artifacts::FreeSpace::available(&HostFs, &std::env::temp_dir());
     assert!(free.unwrap() > 0);
+}
+
+/// libubootenv skips lines it cannot parse and still exits 0 (weft once wrote `name value`, which
+/// U-Boot's own `fw_setenv` takes): a write that did not land must fail, not count as armed.
+/// @relation(AGT-023, scope=function)
+#[test]
+fn an_ignored_environment_write_is_an_error() {
+    let _serial = serial();
+    let dev = Device::new("ignored");
+    let bin = dev.dir.join("bin/fw_setenv");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut backend = dev.backend();
+    let error = backend.arm().unwrap_err();
+    assert!(error.contains("reported success"), "{error}");
+    assert!(error.contains("weft_slot"), "{error}");
 }

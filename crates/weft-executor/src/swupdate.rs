@@ -22,7 +22,8 @@
 //! `upgrade_available=0`, `bootcount=0` and save. The executor:
 //!
 //! - **arm:** `weft_slot=<other>`, `ustate=1`, `upgrade_available=1`, `bootcount=0`, in one
-//!   `fw_setenv -s` script (one atomic environment write);
+//!   `fw_setenv -s` script (one atomic environment write; libubootenv's `name=value` format), read
+//!   back with `fw_printenv`, because libubootenv skips malformed lines and still succeeds;
 //! - **confirm:** `ustate=0`, `upgrade_available=0`, `bootcount=0`;
 //! - **reject:** `bootcount=<bootlimit>`, so the next boot exceeds the limit and falls back.
 
@@ -100,20 +101,27 @@ impl BootEnv for UBootEnv {
             if !safe(name) || value.is_some_and(|v| !safe(v)) {
                 return Err(format!("refusing bootloader variable {name}={value:?}"));
             }
-            match value {
-                Some(v) => {
-                    let _ = writeln!(script, "{name} {v}");
-                }
-                None => {
-                    let _ = writeln!(script, "{name}");
-                }
-            }
+            // libubootenv's script format: `name=value`, `name=` deletes. It skips lines
+            // without `=` silently and still exits 0 (U-Boot's own fw_setenv uses
+            // `name value`), hence the read-back below.
+            let _ = writeln!(script, "{name}={}", value.unwrap_or(""));
         }
         let path = self.scratch.join("fw_setenv.script");
         std::fs::write(&path, script).map_err(|e| format!("{}: {e}", path.display()))?;
         let result = run(Command::new(&self.setenv).arg("-s").arg(&path));
         let _ = std::fs::remove_file(&path);
-        result.map(|_| ())
+        result?;
+        // A write the tool ignored must not count as done.
+        for (name, value) in vars {
+            let now = self.get(name)?;
+            if now.as_deref() != *value {
+                return Err(format!(
+                    "{} reported success, but {name} is {now:?}, not {value:?}",
+                    self.setenv.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
