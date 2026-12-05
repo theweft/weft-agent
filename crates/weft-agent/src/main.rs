@@ -140,10 +140,21 @@ struct OsArgs {
     /// Public key for SWUpdate's own signature check (-k).
     #[arg(long, env = "WEFT_SWUPDATE_KEY")]
     swupdate_key: Option<PathBuf>,
-    /// SWUpdate selections (-e) that write slot a and slot b.
-    #[arg(long, env = "WEFT_SWUPDATE_SELECTIONS", value_delimiter = ',', num_args = 2,
-          default_values = ["stable,copy1", "stable,copy2"])]
-    swupdate_selections: Vec<String>,
+    /// SWUpdate selection (-e) that writes slot a. Selections contain a comma, so each slot has
+    /// its own option.
+    #[arg(
+        long,
+        env = "WEFT_SWUPDATE_SELECTION_A",
+        default_value = "stable,copy1"
+    )]
+    swupdate_selection_a: String,
+    /// SWUpdate selection (-e) that writes slot b.
+    #[arg(
+        long,
+        env = "WEFT_SWUPDATE_SELECTION_B",
+        default_value = "stable,copy2"
+    )]
+    swupdate_selection_b: String,
     /// libubootenv's fw_printenv.
     #[arg(long, env = "WEFT_FW_PRINTENV", default_value = "/usr/bin/fw_printenv")]
     fw_printenv: PathBuf,
@@ -189,13 +200,14 @@ impl ExecutorArgs {
                 let artifacts_dir = o.os_state_dir.join("artifacts");
                 std::fs::create_dir_all(&artifacts_dir)
                     .map_err(|e| format!("{}: {e}", artifacts_dir.display()))?;
-                let [a, b] = <[String; 2]>::try_from(o.swupdate_selections.clone())
-                    .map_err(|_| "--swupdate-selections needs two values".to_string())?;
                 let backend = Swupdate::new(
                     SwupdateConfig {
                         swupdate: o.swupdate.clone(),
                         public_key: o.swupdate_key.clone(),
-                        selection: [a, b],
+                        selection: [
+                            o.swupdate_selection_a.clone(),
+                            o.swupdate_selection_b.clone(),
+                        ],
                         default_bootlimit: 3,
                     },
                     UBootEnv {
@@ -346,5 +358,27 @@ fn main() -> ExitCode {
             eprintln!("weft-agent: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unreachable)]
+mod tests {
+    use super::*;
+
+    /// The executor's command line with only the OS component set: every default must parse
+    /// (the SWUpdate selections contain commas).
+    #[test]
+    fn executor_defaults_parse() {
+        let cli = Cli::try_parse_from(["weft-agent", "executor", "--os-component", "os"])
+            .expect("defaults parse");
+        let Command::Executor { executor, .. } = cli.command else {
+            unreachable!("parsed as executor");
+        };
+        assert_eq!(executor.os.os_component.as_deref(), Some("os"));
+        assert_eq!(executor.os.swupdate_selection_a, "stable,copy1");
+        assert_eq!(executor.os.swupdate_selection_b, "stable,copy2");
+        assert_eq!(executor.os.health_timeout, 300);
+        assert_eq!(executor.os.artifact_sources, Vec::<PathBuf>::new());
     }
 }
