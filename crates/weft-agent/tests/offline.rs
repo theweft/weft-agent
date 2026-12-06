@@ -18,7 +18,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{TENANT, config, delegation, deployment, hex, key, public_file, sign};
+use common::{
+    TENANT, absent_deployment, config, delegation, deployment, granted_deployment, hex, key,
+    public_file, sign,
+};
 use serde_json::Value as Json;
 use weft_verifier::cbor::Value;
 use weft_verifier::crypto::sha256;
@@ -59,6 +62,7 @@ impl Device {
                 "config",
             ])
             .args(["--on-install", install_hook])
+            .args(["--on-remove", r#"echo "$WEFT_COMPONENT" >> removes.log"#])
             .args([
                 "--on-config",
                 r#"echo "$WEFT_COMPONENT $WEFT_CONFIG_HASH" >> configs.log"#,
@@ -240,4 +244,41 @@ fn failed_installs_are_reported_and_retried_not_recorded() {
     let r = d.run("inbox", INSTALL);
     assert_eq!(count(&r, "executed"), 1, "{r}");
     assert_eq!(d.lines("installs.log").len(), 1);
+}
+
+/// A deployment's grants reach the install hook; an absent deployment removes the component
+/// once, through the remove hook, and it is no longer reported as installed.
+/// @relation(AGT-028, scope=function)
+#[test]
+fn grants_reach_the_hook_and_absent_deployments_remove() {
+    let d = Device::new("offline-grants-remove");
+    let root = key(1);
+    d.drop_in(
+        "inbox",
+        "deploy.cose",
+        &sign(
+            &root,
+            &granted_deployment(1, ARTIFACT, &["hw:adc.0", "pub:tel/*"]),
+        ),
+    );
+    let r = d.run(
+        "inbox",
+        r#"echo "$WEFT_COMPONENT $WEFT_GRANTS" >> installs.log"#,
+    );
+    assert_eq!(count(&r, "executed"), 1, "{r}");
+    assert_eq!(
+        r["executed"][0]["grants"],
+        serde_json::json!(["hw:adc.0", "pub:tel/*"])
+    );
+    assert_eq!(d.lines("installs.log"), [r#"app ["hw:adc.0","pub:tel/*"]"#]);
+    assert_eq!(r["installed"]["app"], hex(&ARTIFACT));
+
+    d.drop_in("inbox", "absent.cose", &sign(&root, &absent_deployment(2)));
+    let r = d.run("inbox", INSTALL);
+    assert_eq!(r["executed"][0]["remove"], "app", "{r}");
+    assert!(r["installed"].as_object().unwrap().is_empty(), "{r}");
+    assert_eq!(d.lines("removes.log"), ["app"]);
+    let r = d.run("inbox", INSTALL);
+    assert_eq!(count(&r, "executed"), 0, "{r}");
+    assert_eq!(d.lines("removes.log"), ["app"], "removed once");
 }

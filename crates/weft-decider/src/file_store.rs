@@ -68,6 +68,31 @@ pub trait Fs {
     ///
     /// Any I/O error other than "not found".
     fn remove(&self, path: &Path) -> io::Result<()>;
+
+    /// The file for reading in pieces, or `None` if it does not exist. The default reads the
+    /// whole file; real filesystems stream (large artifacts).
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error other than the file not existing.
+    fn open(&self, path: &Path) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        Ok(self
+            .read(path)?
+            .map(|bytes| Box::new(io::Cursor::new(bytes)) as Box<dyn io::Read>))
+    }
+
+    /// Creates or truncates `path`, writes everything `from` yields and syncs the file's data;
+    /// returns the number of bytes. The default collects them first; real filesystems stream.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error, from `from` too.
+    fn write_synced_from(&self, path: &Path, from: &mut dyn io::Read) -> io::Result<u64> {
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes)?;
+        self.write_synced(path, &bytes)?;
+        Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    }
 }
 
 /// Writes `bytes` to `path` so that it is either complete or absent after a crash: temporary
@@ -146,6 +171,21 @@ impl Fs for StdFs {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        match std::fs::File::open(path) {
+            Ok(file) => Ok(Some(Box::new(io::BufReader::with_capacity(1 << 16, file)))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_synced_from(&self, path: &Path, from: &mut dyn io::Read) -> io::Result<u64> {
+        let mut file = std::fs::File::create(path)?;
+        let written = io::copy(from, &mut file)?;
+        file.sync_all()?;
+        Ok(written)
     }
 }
 

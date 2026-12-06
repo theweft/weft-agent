@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! request  = [0, component, config-hash, config]     ; apply configuration
-//!          / [1, component, artifact-digest, activation / null]  ; install an artifact
+//!          / [1, component, artifact-digest, activation / null, [grant...]]  ; install
+//!          / [2, component, activation / null]        ; remove the component
 //! response = [0] / [1, error-text] / [2, error-text]  ; done, try again later, failed for good
 //! frame    = u32 big-endian length, then deterministic CBOR (at most 1 MiB)
 //! ```
@@ -34,7 +35,8 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 const FRAME_LIMITS: Limits = Limits {
     max_len: MAX_FRAME,
     max_depth: 2,
-    max_items: 8,
+    // An install with weft-verifier's most grants (64), and room.
+    max_items: 80,
 };
 
 fn write_frame(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
@@ -84,11 +86,24 @@ pub fn encode_request(instruction: &Instruction) -> Value {
             component,
             artifact,
             activation,
+            grants,
             ..
         } => Value::Array(vec![
             Value::Int(1),
             Value::text(component),
             Value::Bytes(artifact.to_vec()),
+            activation
+                .as_ref()
+                .map_or(Value::Null, |a| Value::Bytes(a.clone())),
+            Value::Array(grants.iter().map(|g| Value::text(g)).collect()),
+        ]),
+        Instruction::Remove {
+            component,
+            activation,
+            ..
+        } => Value::Array(vec![
+            Value::Int(2),
+            Value::text(component),
             activation
                 .as_ref()
                 .map_or(Value::Null, |a| Value::Bytes(a.clone())),
@@ -107,6 +122,11 @@ pub fn decode_request(value: &Value) -> Result<Instruction, ExecError> {
     let refuse = |why: &str| ExecError::retry(format!("refused request: {why}"));
     let Value::Array(parts) = value else {
         return Err(refuse("not an array"));
+    };
+    let policy = |v: &Value| match v {
+        Value::Null => Ok(None),
+        Value::Bytes(a) => Ok(Some(a.clone())),
+        _ => Err(refuse("activation must be bytes or null")),
     };
     let digest = |v: &Value| {
         v.as_bytes()
@@ -130,15 +150,27 @@ pub fn decode_request(value: &Value) -> Result<Instruction, ExecError> {
                 config: config.clone(),
             })
         }
-        [Value::Int(1), Value::Text(component), artifact, activation] => Ok(Instruction::Install {
+        [
+            Value::Int(1),
+            Value::Text(component),
+            artifact,
+            activation,
+            Value::Array(grants),
+        ] => Ok(Instruction::Install {
             component: component.clone(),
             artifact: digest(artifact)?,
             deployments: Vec::new(),
-            activation: match activation {
-                Value::Null => None,
-                Value::Bytes(a) => Some(a.clone()),
-                _ => return Err(refuse("activation must be bytes or null")),
-            },
+            activation: policy(activation)?,
+            grants: grants
+                .iter()
+                .map(|g| g.as_text().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| refuse("grants must be text"))?,
+        }),
+        [Value::Int(2), Value::Text(component), activation] => Ok(Instruction::Remove {
+            component: component.clone(),
+            deployments: Vec::new(),
+            activation: policy(activation)?,
         }),
         _ => Err(refuse("unknown request")),
     }

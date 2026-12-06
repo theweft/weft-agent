@@ -8,10 +8,13 @@
 //!   `<config-dir>/<component>.json` (atomically), then the optional `on_config` hook runs.
 //! - **Install**: the `on_install` hook runs; it hands the artifact digest to the adopter's own
 //!   OTA tool (`SWUpdate`, Mender, a script). Without a hook, installs fail and are reported.
+//! - **Remove** (an absent deployment): the `on_remove` hook runs. Without one, removals fail.
 //!
 //! Hooks are commands from the local configuration (trusted), run with `/bin/sh -c`. Values from documents reach them
 //! only as environment variables, never interpolated into the command: `WEFT_COMPONENT`,
-//! `WEFT_CONFIG`, `WEFT_CONFIG_HASH`, `WEFT_ARTIFACT`. Delivery is at least once: after a crash
+//! `WEFT_CONFIG`, `WEFT_CONFIG_HASH`, `WEFT_ARTIFACT`, and when a deployment has them
+//! `WEFT_ACTIVATION` (its activation policy, JSON) and `WEFT_GRANTS` (its permission grants, a
+//! JSON list of strings, for the hook to enforce, weft-design docs/08). Delivery is at least once: after a crash
 //! between running a hook and saving the result, the hook runs again, so hooks must be
 //! idempotent. A hook must exit successfully only once its effect is durable (an OTA tool has
 //! written and synced the new slot): weft records success durably and will not repeat it.
@@ -35,6 +38,20 @@ pub struct HookExecutor {
     pub on_config: Option<String>,
     /// Run to install an artifact.
     pub on_install: Option<String>,
+    /// Run to remove a component.
+    pub on_remove: Option<String>,
+}
+
+/// The activation policy as JSON for a hook, if any.
+fn activation_env(component: &str, activation: Option<&[u8]>) -> Result<Option<String>, ExecError> {
+    activation
+        .map(|policy| {
+            let value = cbor::decode(policy, &Limits::DEFAULT).map_err(|e| {
+                ExecError::retry(format!("activation policy of {component}: {e:?}"))
+            })?;
+            Ok(json::to_json(&value).to_string())
+        })
+        .transpose()
 }
 
 /// `<dir>/<segments>.json` for a component like `app/pump`; only `[A-Za-z0-9._-]` segments,
@@ -100,7 +117,7 @@ fn run_hook(command: &str, env: &[(&str, String)]) -> Result<(), ExecError> {
 }
 
 impl Executor for HookExecutor {
-    /// @relation(AGT-014, AGT-015, scope=function)
+    /// @relation(AGT-014, AGT-015, AGT-028, scope=function)
     fn execute(&mut self, instruction: &Instruction) -> Result<(), ExecError> {
         match instruction {
             Instruction::ApplyConfig {
@@ -140,6 +157,7 @@ impl Executor for HookExecutor {
                 component,
                 artifact,
                 activation,
+                grants,
                 ..
             } => {
                 let hook = self
@@ -152,11 +170,26 @@ impl Executor for HookExecutor {
                 ];
                 // The hook installs and activates by itself, so it gets the signed policy to
                 // honour (JSON); the OS updater evaluates it itself.
-                if let Some(policy) = activation {
-                    let value = cbor::decode(policy, &Limits::DEFAULT).map_err(|e| {
-                        ExecError::retry(format!("activation policy of {component}: {e:?}"))
-                    })?;
-                    env.push(("WEFT_ACTIVATION", json::to_json(&value).to_string()));
+                if let Some(policy) = activation_env(component, activation.as_deref())? {
+                    env.push(("WEFT_ACTIVATION", policy));
+                }
+                if !grants.is_empty() {
+                    env.push(("WEFT_GRANTS", serde_json::json!(grants).to_string()));
+                }
+                run_hook(hook, &env)
+            }
+            Instruction::Remove {
+                component,
+                activation,
+                ..
+            } => {
+                let hook = self
+                    .on_remove
+                    .as_ref()
+                    .ok_or_else(|| ExecError::retry("no remove hook configured"))?;
+                let mut env = vec![("WEFT_COMPONENT", component.clone())];
+                if let Some(policy) = activation_env(component, activation.as_deref())? {
+                    env.push(("WEFT_ACTIVATION", policy));
                 }
                 run_hook(hook, &env)
             }

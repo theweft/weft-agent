@@ -160,10 +160,9 @@ impl<E: Executor> OfflineAgent<E> {
                 .map_err(|e| AgentError::Io(format!("removing a document: {e}")))?;
         }
         self.sync.promote(&outcome.shareable);
-        let newly_failed = outcome
-            .failed
-            .iter()
-            .any(|(i, e)| e.permanent && matches!(i, Instruction::Install { .. }));
+        let newly_failed = outcome.failed.iter().any(|(i, e)| {
+            e.permanent && matches!(i, Instruction::Install { .. } | Instruction::Remove { .. })
+        });
         if !outcome.executed.is_empty() || newly_failed {
             let facts = self.decider.facts();
             let executed = Executed {
@@ -189,16 +188,25 @@ impl<E: Executor> OfflineAgent<E> {
         let facts = self.decider.facts();
         let hexes = |v: &[[u8; 32]]| v.iter().map(|x| hex(x)).collect::<Vec<_>>();
         let instruction = |i: &Instruction| match i {
+            Instruction::Remove {
+                component,
+                deployments,
+                ..
+            } => json!({"remove": component, "deployments": hexes(deployments)}),
             Instruction::Install {
                 component,
                 artifact,
                 deployments,
                 activation,
+                grants,
             } => {
                 let mut j = serde_json::Map::new();
                 j.insert("install".into(), json!(component));
                 j.insert("artifact".into(), json!(hex(artifact)));
                 j.insert("deployments".into(), json!(hexes(deployments)));
+                if !grants.is_empty() {
+                    j.insert("grants".into(), json!(grants));
+                }
                 if let Some(policy) = activation
                     .as_deref()
                     .and_then(|p| cbor::decode(p, &CborLimits::DEFAULT).ok())

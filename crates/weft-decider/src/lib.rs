@@ -181,12 +181,23 @@ pub struct Decider<S, E> {
     failed: BTreeSet<Digest>,
 }
 
-/// Whether an install comes only from deployment documents whose install failed for good.
+/// The deployment documents an install or removal comes from.
+fn deployments_of(instruction: &Instruction) -> &[Digest] {
+    match instruction {
+        Instruction::Install { deployments, .. } | Instruction::Remove { deployments, .. } => {
+            deployments
+        }
+        Instruction::ApplyConfig { .. } => &[],
+    }
+}
+
+/// Whether an install or removal comes only from deployment documents whose execution failed
+/// for good.
 ///
 /// @relation(AGT-026, scope=function)
 fn held(instruction: &Instruction, failed: &BTreeSet<Digest>) -> bool {
-    matches!(instruction, Instruction::Install { deployments, .. }
-        if !deployments.is_empty() && deployments.iter().all(|d| failed.contains(d)))
+    let deployments = deployments_of(instruction);
+    !deployments.is_empty() && deployments.iter().all(|d| failed.contains(d))
 }
 
 impl<S: StateStore, E: Executor> Decider<S, E> {
@@ -262,14 +273,16 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
                         } => {
                             self.facts.applied_config.insert(component.clone(), *hash);
                         }
+                        Instruction::Remove { component, .. } => {
+                            self.facts.installed.remove(component);
+                        }
                     }
                     executed.push(instruction.clone());
                 }
                 Err(e) => {
-                    if let (true, Instruction::Install { deployments, .. }) =
-                        (e.permanent, instruction)
-                    {
-                        self.failed.extend(deployments.iter().copied());
+                    if e.permanent {
+                        self.failed
+                            .extend(deployments_of(instruction).iter().copied());
                     }
                     failed.push((instruction.clone(), e));
                 }

@@ -103,9 +103,14 @@ struct ExecutorArgs {
     /// WEFT_CONFIG_HASH).
     #[arg(long, env = "WEFT_ON_CONFIG")]
     on_config: Option<String>,
-    /// Command that installs an artifact (env: WEFT_COMPONENT, WEFT_ARTIFACT = SHA-256 hex).
+    /// Command that installs an artifact (env: WEFT_COMPONENT, WEFT_ARTIFACT = SHA-256 hex,
+    /// WEFT_ACTIVATION and WEFT_GRANTS as JSON when the deployment has them).
     #[arg(long, env = "WEFT_ON_INSTALL")]
     on_install: Option<String>,
+    /// Command that removes a component (an absent deployment; env: WEFT_COMPONENT,
+    /// WEFT_ACTIVATION).
+    #[arg(long, env = "WEFT_ON_REMOVE")]
+    on_remove: Option<String>,
     #[command(flatten)]
     os: OsArgs,
 }
@@ -137,9 +142,14 @@ struct OsArgs {
     /// The swupdate binary.
     #[arg(long, env = "WEFT_SWUPDATE", default_value = "/usr/bin/swupdate")]
     swupdate: PathBuf,
-    /// Public key for SWUpdate's own signature check (-k).
+    /// Certificate (CMS: the CA) or public key for SWUpdate's own signature check (-k), as the
+    /// image build installed it (weft-design docs/24 §3.4). Required unless
+    /// --swupdate-unsigned.
     #[arg(long, env = "WEFT_SWUPDATE_KEY")]
     swupdate_key: Option<PathBuf>,
+    /// Development only: let SWUpdate install bundles without checking their signature.
+    #[arg(long, env = "WEFT_SWUPDATE_UNSIGNED")]
+    swupdate_unsigned: bool,
     /// SWUpdate selection (-e) that writes slot a. Selections contain a comma, so each slot has
     /// its own option.
     #[arg(
@@ -182,10 +192,13 @@ impl ExecutorArgs {
             config_dir: self.config_dir.clone(),
             on_config: self.on_config.clone(),
             on_install: self.on_install.clone(),
+            on_remove: self.on_remove.clone(),
         }
     }
 
     /// The hooks plus OS updates when configured, with an interrupted update resumed.
+    ///
+    /// @relation(AGT-027, scope=function)
     #[cfg(unix)]
     fn build(&self) -> Result<weft_agent::os::AgentExecutor, String> {
         use weft_agent::os::{AgentExecutor, OsComponent, SystemdHost};
@@ -197,6 +210,21 @@ impl ExecutorArgs {
             None => None,
             Some(name) => {
                 let o = &self.os;
+                match (&o.swupdate_key, o.swupdate_unsigned) {
+                    (Some(_), true) => {
+                        return Err("give either --swupdate-key or --swupdate-unsigned".into());
+                    }
+                    (None, false) => {
+                        return Err("OS updates need --swupdate-key (SWUpdate's certificate \
+                                    from the image build); --swupdate-unsigned only for \
+                                    development"
+                            .into());
+                    }
+                    (Some(key), false) if !key.is_file() => {
+                        return Err(format!("SWUpdate key {} is missing", key.display()));
+                    }
+                    _ => {}
+                }
                 let artifacts_dir = o.os_state_dir.join("artifacts");
                 std::fs::create_dir_all(&artifacts_dir)
                     .map_err(|e| format!("{}: {e}", artifacts_dir.display()))?;
@@ -380,5 +408,27 @@ mod tests {
         assert_eq!(executor.os.swupdate_selection_b, "stable,copy2");
         assert_eq!(executor.os.health_timeout, 300);
         assert_eq!(executor.os.artifact_sources, Vec::<PathBuf>::new());
+    }
+
+    /// OS updates refuse to start without SWUpdate's key, unless explicitly unsigned, and not
+    /// with both (weft-design docs/24 §3.4).
+    /// @relation(AGT-027, scope=function)
+    #[cfg(unix)]
+    #[test]
+    fn os_updates_need_swupdates_key() {
+        let build = |extra: &[&str]| {
+            let mut args = vec!["weft-agent", "executor", "--os-component", "os"];
+            args.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(args).expect("parses");
+            let Command::Executor { executor, .. } = cli.command else {
+                unreachable!("parsed as executor");
+            };
+            executor.build().err().unwrap_or_default()
+        };
+        assert!(build(&[]).contains("need --swupdate-key"));
+        assert!(build(&["--swupdate-key", "/nonexistent/ca.pem"]).contains("is missing"));
+        assert!(
+            build(&["--swupdate-key", "/etc/hostname", "--swupdate-unsigned"]).contains("either")
+        );
     }
 }

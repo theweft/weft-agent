@@ -106,6 +106,7 @@ fn executor(dir: &Path) -> AgentExecutor {
                 "echo \"$WEFT_COMPONENT\" >> '{}/hook.log'",
                 dir.display()
             )),
+            on_remove: None,
         },
         os: Some(OsComponent {
             name: "os".into(),
@@ -140,6 +141,7 @@ fn install(component: &str, image: &[u8]) -> Instruction {
         artifact: sha256(image),
         deployments: vec![[7; 32]],
         activation: None,
+        grants: Vec::new(),
     }
 }
 
@@ -336,4 +338,22 @@ fn shutdown_blockers_are_read_from_logind() {
         Vec::<String>::new()
     );
     assert!(weft_agent::os::blocking_shutdown(b"nonsense").is_err());
+}
+
+/// The operating system cannot be removed: an absent deployment of it fails for good.
+/// @relation(AGT-028, scope=function)
+#[test]
+fn the_os_component_cannot_be_removed() {
+    let _serial = serial();
+    let dir = device("remove-os");
+    let mut exec = executor(&dir);
+    let error = exec
+        .execute(&Instruction::Remove {
+            component: "os".into(),
+            deployments: vec![[7; 32]],
+            activation: None,
+        })
+        .unwrap_err();
+    assert!(error.permanent, "{error:?}");
+    assert!(error.message.contains("cannot be removed"), "{error:?}");
 }

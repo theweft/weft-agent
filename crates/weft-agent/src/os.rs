@@ -7,7 +7,8 @@
 //!
 //! - **Artifacts** come from configured source directories (for example `<inbox>/artifacts` on
 //!   a USB stick): a file named after the digest's hex, or any file whose SHA-256 matches. The
-//!   digest is the trust, so the source needs none, and the executor parses nothing.
+//!   digest is the trust, so the source needs none, and the executor parses nothing. Files are
+//!   read in pieces: an image never has to fit in memory.
 //! - **Resume** runs when the executor starts: after the reboot into a new slot it runs the
 //!   health check and confirms or rejects (possibly rebooting again).
 //! - **Health check:** the listed systemd units must become `active` and the optional command
@@ -24,12 +25,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use weft_decider::{ExecError, Executor};
-use weft_executor::artifacts::HostFs;
+use weft_executor::artifacts::{ArtifactError, HostFs, sha256_stream};
 use weft_executor::gates::{GateEnv, Policy};
 use weft_executor::os_update::{Host, OsUpdater, Progress};
 use weft_executor::swupdate::{Swupdate, UBootEnv};
 use weft_verifier::Instruction;
-use weft_verifier::crypto::sha256;
 
 use crate::executor::HookExecutor;
 use crate::hex;
@@ -201,8 +201,10 @@ pub struct OsComponent {
 }
 
 impl OsComponent {
-    /// Copies the artifact into the store from the first source that has it.
-    /// @relation(AGT-024, scope=function)
+    /// Copies the artifact into the store from the first source that has it, in pieces: a file
+    /// named after the digest is streamed in and checked on the way; any other file is hashed
+    /// first, so only the matching one is copied.
+    /// @relation(AGT-020, AGT-024, scope=function)
     fn stage(&self, digest: &[u8; 32]) -> Result<(), ExecError> {
         let store = self.updater.artifacts();
         if store
@@ -213,19 +215,25 @@ impl OsComponent {
         }
         let name = hex(digest);
         for dir in &self.sources {
-            let mut candidates = vec![dir.join(&name), dir.join(format!("{name}.swu"))];
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                let mut rest: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                rest.sort();
-                candidates.extend(rest);
-            }
-            for path in candidates {
-                if let Some(bytes) = read_limited(&path, self.max_size)
-                    && sha256(&bytes) == *digest
-                {
-                    return store
-                        .put(&bytes, digest)
-                        .map_err(|e| ExecError::retry(format!("staging {name}: {e}")));
+            let named = [dir.join(&name), dir.join(format!("{name}.swu"))];
+            let mut rest: Vec<PathBuf> = std::fs::read_dir(dir)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            rest.sort();
+            for path in named.iter().chain(rest.iter()) {
+                let Some(size) = regular_size(path, self.max_size) else {
+                    continue;
+                };
+                if !named.contains(path) && hash_file(path).as_ref() != Some(digest) {
+                    continue;
+                }
+                let Ok(mut file) = std::fs::File::open(path) else {
+                    continue;
+                };
+                match store.put_from(&mut file, size, digest) {
+                    Ok(()) => return Ok(()),
+                    Err(ArtifactError::Mismatch) => {}
+                    Err(e) => return Err(ExecError::retry(format!("staging {name}: {e}"))),
                 }
             }
         }
@@ -236,13 +244,16 @@ impl OsComponent {
     }
 }
 
-/// A regular file's contents if it is at most `max` bytes.
-fn read_limited(path: &Path, max: u64) -> Option<Vec<u8>> {
+/// A regular file's size if it is at most `max` bytes.
+fn regular_size(path: &Path, max: u64) -> Option<u64> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max {
-        return None;
-    }
-    std::fs::read(path).ok()
+    (meta.is_file() && meta.len() <= max).then_some(meta.len())
+}
+
+/// A file's SHA-256, read in pieces.
+fn hash_file(path: &Path) -> Option<[u8; 32]> {
+    let mut file = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(path).ok()?);
+    sha256_stream(&mut file).ok()
 }
 
 /// The executor: OS updates for one component, hooks for everything else.
@@ -295,6 +306,11 @@ impl Executor for AgentExecutor {
                         hex(artifact)
                     ))),
                 }
+            }
+            (Instruction::Remove { component, .. }, Some(os)) if *component == os.name => {
+                Err(ExecError::permanent(format!(
+                    "{component} is the operating system: it cannot be removed"
+                )))
             }
             _ => self.hooks.execute(instruction),
         }

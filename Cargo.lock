@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "weft-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "weft-decider"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ed25519-dalek",
  "tokio",
@@ -680,8 +680,9 @@ dependencies = [
 
 [[package]]
 name = "weft-executor"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
+ "sha2",
  "tokio",
  "turmoil",
  "weft-decider",
@@ -690,14 +691,14 @@ dependencies = [
 
 [[package]]
 name = "weft-sync"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "weft-verifier",
 ]
 
 [[package]]
 name = "weft-transport"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "turmoil",
  "weft-verifier",
@@ -705,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "weft-verifier"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ed25519-dalek",
  "minicbor",

@@ -109,3 +109,25 @@ pub fn deployment(version: i64, artifact: [u8; 32]) -> Value {
     f.push((Value::text("artifact"), Value::Bytes(artifact.to_vec())));
     Value::Map(f)
 }
+
+/// A deployment of `app` giving it permission grants.
+pub fn granted_deployment(version: i64, artifact: [u8; 32], grants: &[&str]) -> Value {
+    let mut doc = deployment(version, artifact);
+    if let Value::Map(f) = &mut doc {
+        f.push((
+            Value::text("grants"),
+            Value::Array(grants.iter().map(|g| Value::text(g)).collect()),
+        ));
+    }
+    doc
+}
+
+/// An absent deployment of `app`: remove it.
+pub fn absent_deployment(version: i64) -> Value {
+    let mut doc = deployment(version, [0; 32]);
+    if let Value::Map(f) = &mut doc {
+        f.retain(|(k, _)| k.as_text() != Some("artifact"));
+        f.push((Value::text("absent"), Value::Bool(true)));
+    }
+    doc
+}

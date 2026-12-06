@@ -236,6 +236,7 @@ fn the_executor_refuses_anything_but_valid_typed_requests() {
                 Value::text("os"),
                 Value::Bytes(vec![0; 32]),
                 Value::Int(5),
+                Value::Array(Vec::new()),
             ]),
         ),
         "activation must be bytes or null",
@@ -274,4 +275,28 @@ fn the_executor_refuses_anything_but_valid_typed_requests() {
         decide(&dir)
     };
     assert_eq!(count(&r, "executed"), 1, "{r}");
+}
+
+/// An executor configured for OS updates does not start without `SWUpdate`'s certificate: the
+/// second signature check must not be skipped by accident.
+/// @relation(AGT-027, scope=function)
+#[test]
+fn os_updates_do_not_start_without_swupdates_key() {
+    let dir = setup("separated-no-swupdate-key");
+    let out = Command::new(BIN)
+        .current_dir(&dir)
+        .args([
+            "executor",
+            "--socket",
+            "run/executor.sock",
+            "--os-component",
+            "os",
+        ])
+        .args(["--os-state-dir", "state/os"])
+        .env_remove("WEFT_SWUPDATE_KEY")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("need --swupdate-key"), "{stderr}");
 }

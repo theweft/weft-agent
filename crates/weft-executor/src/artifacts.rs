@@ -8,15 +8,15 @@
 //! checked when an artifact enters the store and again before it is used, so a file damaged or
 //! changed in between is never installed.
 //!
-//! Step 1 keeps whole artifacts in memory while storing and checking them; streaming file I/O
-//! for multi-gigabyte images comes with the real `SWUpdate` backend.
+//! Artifacts stream through in pieces ([`Fs::open`], [`Fs::write_synced_from`]) and are hashed
+//! on the way, so a multi-gigabyte image never has to fit in memory.
 
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use weft_decider::{Fs, write_atomic};
-use weft_verifier::crypto::sha256;
+use sha2::{Digest as _, Sha256};
+use weft_decider::Fs;
 
 use crate::{Digest, hex};
 
@@ -93,6 +93,48 @@ pub struct ArtifactStore<F> {
 
 const PREFIX: &str = "sha256-";
 
+/// Passes bytes through, hashing them and counting them, and fails once more than `limit`
+/// bytes came.
+struct Hashing<'r> {
+    inner: &'r mut dyn Read,
+    hash: Sha256,
+    count: u64,
+    limit: u64,
+}
+
+impl Read for Hashing<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let chunk = buf.get(..n).unwrap_or_default();
+        self.hash.update(chunk);
+        self.count = self
+            .count
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.count > self.limit {
+            return Err(io::Error::other(TOO_LARGE));
+        }
+        Ok(n)
+    }
+}
+
+const TOO_LARGE: &str = "artifact exceeds the size limit";
+
+/// SHA-256 of everything `reader` yields, read in pieces.
+///
+/// # Errors
+///
+/// Any I/O error from `reader`.
+pub fn sha256_stream(reader: &mut dyn Read) -> io::Result<Digest> {
+    let mut hashing = Hashing {
+        inner: reader,
+        hash: Sha256::new(),
+        count: 0,
+        limit: u64::MAX,
+    };
+    io::copy(&mut hashing, &mut io::sink())?;
+    Ok(hashing.hash.finalize().into())
+}
+
 impl<F: Fs + FreeSpace> ArtifactStore<F> {
     /// A store in `dir` (which must exist) for artifacts of at most `max_size` bytes.
     pub fn new(fs: F, dir: impl Into<PathBuf>, max_size: u64) -> Self {
@@ -114,7 +156,7 @@ impl<F: Fs + FreeSpace> ArtifactStore<F> {
     ///
     /// Any I/O error.
     pub fn contains(&self, digest: &Digest) -> Result<bool, ArtifactError> {
-        Ok(self.fs.read(&self.path(digest))?.is_some())
+        Ok(self.fs.open(&self.path(digest))?.is_some())
     }
 
     /// Stores `bytes`, which must have the digest `expected`. Storing an artifact that is
@@ -122,18 +164,33 @@ impl<F: Fs + FreeSpace> ArtifactStore<F> {
     ///
     /// # Errors
     ///
-    /// [`ArtifactError::Mismatch`], [`ArtifactError::TooLarge`], [`ArtifactError::NoSpace`]
-    /// (checked before anything is written), or an I/O error.
+    /// As [`put_from`](Self::put_from).
     ///
     /// @relation(AGT-020, scope=function)
     pub fn put(&self, bytes: &[u8], expected: &Digest) -> Result<(), ArtifactError> {
-        if sha256(bytes) != *expected {
-            return Err(ArtifactError::Mismatch);
-        }
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.put_from(&mut io::Cursor::new(bytes), size, expected)
+    }
+
+    /// Stores the `size` bytes `reader` yields, which must have the digest `expected`, in
+    /// pieces: hashed while written to a temporary file, renamed into place only if the digest
+    /// matches. Storing an artifact that is already there is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// [`ArtifactError::TooLarge`] and [`ArtifactError::NoSpace`] (checked before anything is
+    /// written), [`ArtifactError::Mismatch`] (nothing is left behind), or an I/O error.
+    ///
+    /// @relation(AGT-020, scope=function)
+    pub fn put_from(
+        &self,
+        reader: &mut dyn Read,
+        size: u64,
+        expected: &Digest,
+    ) -> Result<(), ArtifactError> {
         if self.contains(expected)? {
             return Ok(());
         }
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > self.max_size {
             return Err(ArtifactError::TooLarge {
                 size,
@@ -147,11 +204,64 @@ impl<F: Fs + FreeSpace> ArtifactStore<F> {
                 available,
             });
         }
-        write_atomic(&self.fs, &self.path(expected), bytes)?;
+        let path = self.path(expected);
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let mut hashing = Hashing {
+            inner: reader,
+            hash: Sha256::new(),
+            count: 0,
+            limit: self.max_size,
+        };
+        let written = self.fs.write_synced_from(&tmp, &mut hashing);
+        let digest: Digest = hashing.hash.finalize().into();
+        match written {
+            Ok(_) if digest == *expected => {}
+            Ok(_) => {
+                self.fs.remove(&tmp)?;
+                return Err(ArtifactError::Mismatch);
+            }
+            Err(e) => {
+                self.fs.remove(&tmp)?;
+                return Err(if e.to_string() == TOO_LARGE {
+                    ArtifactError::TooLarge {
+                        size: hashing.count,
+                        limit: self.max_size,
+                    }
+                } else {
+                    e.into()
+                });
+            }
+        }
+        self.fs.rename(&tmp, &path)?;
+        self.fs.sync_dir(&self.dir)?;
         Ok(())
     }
 
-    /// The artifact's bytes, checked against its digest. A damaged file is removed.
+    /// Checks the stored artifact against its digest, reading it in pieces. A damaged file is
+    /// removed.
+    ///
+    /// # Errors
+    ///
+    /// [`ArtifactError::Missing`], [`ArtifactError::Corrupt`] or an I/O error.
+    ///
+    /// @relation(AGT-020, scope=function)
+    pub fn verify(&self, digest: &Digest) -> Result<(), ArtifactError> {
+        let path = self.path(digest);
+        let actual = {
+            let mut file = self.fs.open(&path)?.ok_or(ArtifactError::Missing)?;
+            sha256_stream(&mut file)?
+        };
+        if actual != *digest {
+            self.fs.remove(&path)?;
+            return Err(ArtifactError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// The artifact's bytes, checked against its digest, for small artifacts only (it reads the
+    /// whole file). A damaged file is removed.
     ///
     /// # Errors
     ///
@@ -159,13 +269,10 @@ impl<F: Fs + FreeSpace> ArtifactStore<F> {
     ///
     /// @relation(AGT-020, scope=function)
     pub fn read_verified(&self, digest: &Digest) -> Result<Vec<u8>, ArtifactError> {
-        let path = self.path(digest);
-        let bytes = self.fs.read(&path)?.ok_or(ArtifactError::Missing)?;
-        if sha256(&bytes) != *digest {
-            self.fs.remove(&path)?;
-            return Err(ArtifactError::Corrupt);
-        }
-        Ok(bytes)
+        self.verify(digest)?;
+        self.fs
+            .read(&self.path(digest))?
+            .ok_or(ArtifactError::Missing)
     }
 
     /// Removes every stored artifact not in `keep`, and leftover temporary files.
@@ -212,6 +319,12 @@ impl Fs for HostFs {
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
         weft_decider::StdFs.remove(path)
+    }
+    fn open(&self, path: &Path) -> io::Result<Option<Box<dyn Read + '_>>> {
+        weft_decider::StdFs.open(path)
+    }
+    fn write_synced_from(&self, path: &Path, from: &mut dyn Read) -> io::Result<u64> {
+        weft_decider::StdFs.write_synced_from(path, from)
     }
 }
 

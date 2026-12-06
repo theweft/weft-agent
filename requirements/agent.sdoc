@@ -411,4 +411,30 @@ Retrying a rolled-back image would reboot the device into it again and again; a 
 <<<
 SATISFIES: SYS-050
 
+[REQUIREMENT]
+UID: AGT-027
+STATUS: Active
+VERIFICATION: Test
+TITLE: SWUpdate checks signatures too
+STATEMENT: >>>
+The executor shall run OS updates only with SWUpdate's verification certificate or key (installed read-only by the image build) and pass it to every SWUpdate run, unless it was started explicitly without signature checks for development; it shall refuse to start when the configured file is missing.
+<<<
+RATIONALE: >>>
+SWUpdate's signature is a second check independent of weft's trust chain: a compromised weft deployer key can authorize an artifact but cannot make an image the build pipeline did not sign install (weft-design docs/24 §3.4, §6).
+<<<
+SATISFIES: SYS-050
+
+[REQUIREMENT]
+UID: AGT-028
+STATUS: Active
+VERIFICATION: Test
+TITLE: Removal and grants reach the executor
+STATEMENT: >>>
+The executor shall remove a component when the verifier instructs it (an absent deployment) through the configured remove hook, and the decider shall then no longer count it as installed; the operating system component shall refuse removal for good. Install hooks shall receive a deployment's permission grants (JSON list) to enforce.
+<<<
+RATIONALE: >>>
+Removal and grants are part of the signed desired state (weft-design docs/08); what a grant means is the workload's business, so the hook enforces it.
+<<<
+SATISFIES: SYS-010
+
 [[/SECTION]]

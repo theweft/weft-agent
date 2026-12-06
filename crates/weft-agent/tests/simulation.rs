@@ -299,6 +299,9 @@ impl Executor for DiskExecutor {
             } => {
                 disk.installed.insert(component.clone(), *artifact);
             }
+            Instruction::Remove { component, .. } => {
+                disk.installed.remove(component);
+            }
             Instruction::ApplyConfig {
                 component,
                 hash,

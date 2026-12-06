@@ -459,8 +459,8 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
             }
         }
         // Check the bytes before announcing the install, so a missing artifact leaves no record.
-        match self.artifacts.read_verified(artifact) {
-            Ok(_) => {}
+        match self.artifacts.verify(artifact) {
+            Ok(()) => {}
             Err(e @ (ArtifactError::Missing | ArtifactError::Corrupt)) => {
                 return Err(err(&format!("artifact {}", hex(artifact)), e));
             }
