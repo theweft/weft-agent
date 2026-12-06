@@ -4,7 +4,9 @@
 //! `SWUpdate` backend for A/B devices with U-Boot (weft-design docs/24 §3.4, §3.6).
 //!
 //! `SWUpdate` runs as a one-shot process that only writes the inactive slot:
-//! `swupdate -i <artifact> -m -e <selection> [-k <key>]`. `-m` keeps it from setting the update
+//! `swupdate -i <artifact> -m -e <selection> [-k <key>]`. With [`SwupdateConfig::stream`] the
+//! executor pipes the (already verified) artifact into `swupdate -i /dev/stdin` instead: the
+//! path a download will take when it no longer stages a whole image (docs/24 §3.4). `-m` keeps it from setting the update
 //! state; weft sets the bootloader variables itself when it arms the slot, so writing and arming
 //! stay separate (a power cut before activation cannot boot the new image). The image's
 //! `sw-description` must therefore not switch slots (no `bootenv` for the slot variable).
@@ -28,8 +30,9 @@
 //! - **reject:** `bootcount=<bootlimit>`, so the next boot exceeds the limit and falls back.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::os_update::{BootState, OsBackend};
 
@@ -64,6 +67,47 @@ fn run(command: &mut Command) -> Result<Vec<u8>, String> {
             stderr.trim()
         ))
     }
+}
+
+/// Runs `command` with `input` copied to its standard input, in pieces, while it runs; returns
+/// like [`run`]. A command that exits early (it rejected the bundle) reports its own error, not
+/// the broken pipe.
+fn run_piped(command: &mut Command, input: &Path) -> Result<Vec<u8>, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let stdin = child.stdin.take();
+    let feeder = std::thread::spawn(move || -> std::io::Result<u64> {
+        let Some(mut stdin) = stdin else {
+            return Ok(0);
+        };
+        let copied = std::io::copy(&mut file, &mut stdin)?;
+        stdin.flush()?;
+        Ok(copied)
+        // `stdin` is dropped here: end of input.
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let fed = feeder
+        .join()
+        .map_err(|_| format!("{program}: feeding the artifact panicked"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{program} failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    // Success with input left over means the tool did not read the whole bundle.
+    fed.map_err(|e| format!("{program}: feeding the artifact: {e}"))?;
+    Ok(output.stdout)
 }
 
 /// The U-Boot environment through libubootenv's `fw_printenv` and `fw_setenv`.
@@ -138,6 +182,8 @@ pub struct SwupdateConfig {
     pub selection: [String; 2],
     /// `bootlimit` when the environment does not set it.
     pub default_bootlimit: u32,
+    /// Pipe the artifact into `swupdate -i /dev/stdin` instead of passing its path.
+    pub stream: bool,
 }
 
 /// [`OsBackend`] through `SWUpdate` and a [`BootEnv`].
@@ -184,16 +230,25 @@ impl<E: BootEnv> OsBackend for Swupdate<E> {
         let [a, b] = &self.config.selection;
         let selection = if target == 'a' { a } else { b };
         let mut command = Command::new(&self.config.swupdate);
+        let input = if self.config.stream {
+            Path::new("/dev/stdin")
+        } else {
+            artifact
+        };
         command
             .arg("-i")
-            .arg(artifact)
+            .arg(input)
             .arg("-m")
             .arg("-e")
             .arg(selection);
         if let Some(key) = &self.config.public_key {
             command.arg("-k").arg(key);
         }
-        run(&mut command)?;
+        if self.config.stream {
+            run_piped(&mut command, artifact)?;
+        } else {
+            run(&mut command)?;
+        }
         self.env.set(&[
             ("ustate", Some("0")),
             ("upgrade_available", Some("0")),

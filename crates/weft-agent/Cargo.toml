@@ -15,12 +15,18 @@ readme = "../../README.md"
 name = "weft-agent"
 path = "src/main.rs"
 
+[features]
+default = ["zenoh"]
+# `weft-agent sync` over Zenoh, the reference transport.
+zenoh = ["dep:weft-zenoh", "tokio/rt-multi-thread"]
+
 [dependencies]
 weft-verifier.workspace = true
 weft-transport.workspace = true
 weft-sync.workspace = true
 weft-decider.workspace = true
 weft-executor.workspace = true
+weft-zenoh = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 serde_json.workspace = true
 clap.workspace = true

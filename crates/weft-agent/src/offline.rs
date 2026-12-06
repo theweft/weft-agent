@@ -32,8 +32,8 @@ use crate::storage::{DocumentDir, Executed, scan_inbox};
 pub struct Paths {
     /// Documents, verifier state and executed results.
     pub state_dir: PathBuf,
-    /// Scanned read-only for new documents.
-    pub inbox: Option<PathBuf>,
+    /// Scanned read-only for new documents (a USB stick, the sync process's network inbox).
+    pub inboxes: Vec<PathBuf>,
     /// `report.json` goes here.
     pub outbox: PathBuf,
 }
@@ -69,7 +69,7 @@ pub struct OfflineAgent<E> {
     docs: DocumentDir<StdFs>,
     decider: Decider<FileStore, E>,
     executed_store: FileStore,
-    inbox: Option<PathBuf>,
+    inboxes: Vec<PathBuf>,
     outbox: PathBuf,
     limits: Limits,
 }
@@ -123,7 +123,7 @@ impl<E: Executor> OfflineAgent<E> {
             docs,
             decider,
             executed_store,
-            inbox: paths.inbox.clone(),
+            inboxes: paths.inboxes.clone(),
             outbox: paths.outbox.clone(),
             limits,
         })
@@ -137,7 +137,7 @@ impl<E: Executor> OfflineAgent<E> {
     ///
     /// @relation(AGT-011, AGT-012, AGT-013, AGT-016, scope=function)
     pub fn round(&mut self) -> Result<Json, AgentError> {
-        if let Some(inbox) = &self.inbox {
+        for inbox in &self.inboxes {
             let candidates = scan_inbox(&StdFs, inbox, self.limits.max_document)
                 .map_err(|e| io("scanning", inbox, &e))?;
             for bytes in candidates {
@@ -237,6 +237,8 @@ impl<E: Executor> OfflineAgent<E> {
             })).collect::<Vec<_>>(),
             "withheld": d.withheld,
             "accepted": hexes(&d.accepted),
+            // Verified documents other nodes may receive from this one (weft-agent sync).
+            "shareable": hexes(&outcome.shareable),
             "rejected": d.rejected.iter().map(|r| json!({"document": hex(&r.digest), "reason": format!("{:?}", r.reason)})).collect::<Vec<_>>(),
             "pending": self.sync.pending().iter().map(|x| hex(x)).collect::<Vec<_>>(),
             // Stays listed after the round that rejected them (they are not seen again).

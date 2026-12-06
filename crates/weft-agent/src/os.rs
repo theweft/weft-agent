@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 The weft authors
 // SPDX-License-Identifier: MIT
 
-//! OS updates in the executor process (weft-design docs/24): one component (for example `os`)
-//! is installed through `weft-executor`'s updater with the `SWUpdate` backend; every other
-//! instruction goes to the L1 hooks.
+//! OS updates and apps in the executor process (weft-design docs/24, docs/08): one component
+//! (for example `os`) is installed through `weft-executor`'s updater with the `SWUpdate`
+//! backend, components below the app prefix (for example `app/pump`) run as Podman containers
+//! (`weft_executor::podman`), and every other instruction goes to the L1 hooks.
 //!
 //! - **Artifacts** come from configured source directories (for example `<inbox>/artifacts` on
 //!   a USB stick): a file named after the digest's hex, or any file whose SHA-256 matches. The
@@ -25,9 +26,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use weft_decider::{ExecError, Executor};
-use weft_executor::artifacts::{ArtifactError, HostFs, sha256_stream};
+use weft_executor::artifacts::{ArtifactError, ArtifactStore, HostFs, sha256_stream};
 use weft_executor::gates::{GateEnv, Policy};
 use weft_executor::os_update::{Host, OsUpdater, Progress};
+use weft_executor::podman::Podman;
 use weft_executor::swupdate::{Swupdate, UBootEnv};
 use weft_verifier::Instruction;
 
@@ -89,7 +91,21 @@ fn sh_until(command: &str, deadline: Instant) -> Result<(), String> {
 /// Before this (2026-01-01 UTC) the system clock is taken as unset: time windows stay closed.
 const CLOCK_FLOOR: u64 = 1_767_225_600;
 
+/// The gates' view of this system: the clock and logind.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemGates;
+
 impl GateEnv for SystemdHost {
+    fn utc_minute(&self) -> Option<u16> {
+        SystemGates.utc_minute()
+    }
+
+    fn shutdown_inhibitors(&self) -> Result<Vec<String>, String> {
+        SystemGates.shutdown_inhibitors()
+    }
+}
+
+impl GateEnv for SystemGates {
     /// @relation(AGT-025, scope=function)
     fn utc_minute(&self) -> Option<u16> {
         let now = std::time::SystemTime::now()
@@ -200,48 +216,60 @@ pub struct OsComponent {
     pub max_size: u64,
 }
 
-impl OsComponent {
-    /// Copies the artifact into the store from the first source that has it, in pieces: a file
-    /// named after the digest is streamed in and checked on the way; any other file is hashed
-    /// first, so only the matching one is copied.
-    /// @relation(AGT-020, AGT-024, scope=function)
-    fn stage(&self, digest: &[u8; 32]) -> Result<(), ExecError> {
-        let store = self.updater.artifacts();
-        if store
-            .contains(digest)
-            .map_err(|e| ExecError::retry(e.to_string()))?
-        {
-            return Ok(());
-        }
-        let name = hex(digest);
-        for dir in &self.sources {
-            let named = [dir.join(&name), dir.join(format!("{name}.swu"))];
-            let mut rest: Vec<PathBuf> = std::fs::read_dir(dir)
-                .map(|entries| entries.flatten().map(|e| e.path()).collect())
-                .unwrap_or_default();
-            rest.sort();
-            for path in named.iter().chain(rest.iter()) {
-                let Some(size) = regular_size(path, self.max_size) else {
-                    continue;
-                };
-                if !named.contains(path) && hash_file(path).as_ref() != Some(digest) {
-                    continue;
-                }
-                let Ok(mut file) = std::fs::File::open(path) else {
-                    continue;
-                };
-                match store.put_from(&mut file, size, digest) {
-                    Ok(()) => return Ok(()),
-                    Err(ArtifactError::Mismatch) => {}
-                    Err(e) => return Err(ExecError::retry(format!("staging {name}: {e}"))),
-                }
+/// Copies `digest` into `store` from the first source directory that has it, in pieces: a file
+/// named after the digest (optionally with `extension`) is streamed in and checked on the way;
+/// any other file is hashed first, so only the matching one is copied.
+/// @relation(AGT-020, AGT-024, scope=function)
+fn stage(
+    store: &ArtifactStore<HostFs>,
+    sources: &[PathBuf],
+    max_size: u64,
+    digest: &[u8; 32],
+    extension: &str,
+) -> Result<(), ExecError> {
+    if store
+        .contains(digest)
+        .map_err(|e| ExecError::retry(e.to_string()))?
+    {
+        return Ok(());
+    }
+    let name = hex(digest);
+    for dir in sources {
+        let named = [dir.join(&name), dir.join(format!("{name}{extension}"))];
+        let mut rest: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        rest.sort();
+        for path in named.iter().chain(rest.iter()) {
+            let Some(size) = regular_size(path, max_size) else {
+                continue;
+            };
+            if !named.contains(path) && hash_file(path).as_ref() != Some(digest) {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(path) else {
+                continue;
+            };
+            match store.put_from(&mut file, size, digest) {
+                Ok(()) => return Ok(()),
+                Err(ArtifactError::Mismatch) => {}
+                Err(e) => return Err(ExecError::retry(format!("staging {name}: {e}"))),
             }
         }
-        Err(ExecError::retry(format!(
-            "artifact {name} not found in {:?}",
-            self.sources
-        )))
     }
+    Err(ExecError::retry(format!(
+        "artifact {name} not found in {sources:?}"
+    )))
+}
+
+/// Apps (components below the prefix) as Podman containers.
+pub struct Apps {
+    /// The backend, with its own artifact store.
+    pub podman: Podman,
+    /// Directories to take image archives from.
+    pub sources: Vec<PathBuf>,
+    /// Largest archive read from a source.
+    pub max_size: u64,
 }
 
 /// A regular file's size if it is at most `max` bytes.
@@ -256,12 +284,14 @@ fn hash_file(path: &Path) -> Option<[u8; 32]> {
     sha256_stream(&mut file).ok()
 }
 
-/// The executor: OS updates for one component, hooks for everything else.
+/// The executor: OS updates for one component, apps through Podman, hooks for everything else.
 pub struct AgentExecutor {
     /// L1 hooks and config files.
     pub hooks: HookExecutor,
     /// OS updates, when configured.
     pub os: Option<OsComponent>,
+    /// Apps, when configured.
+    pub apps: Option<Apps>,
 }
 
 impl AgentExecutor {
@@ -281,8 +311,40 @@ impl AgentExecutor {
 }
 
 impl Executor for AgentExecutor {
-    /// @relation(AGT-024, scope=function)
+    /// @relation(AGT-024, AGT-029, scope=function)
     fn execute(&mut self, instruction: &Instruction) -> Result<(), ExecError> {
+        if let Some(apps) = &mut self.apps {
+            match instruction {
+                Instruction::Install {
+                    component,
+                    artifact,
+                    activation,
+                    grants,
+                    ..
+                } if apps.podman.app(component).is_some() => {
+                    stage(
+                        apps.podman.store(),
+                        &apps.sources,
+                        apps.max_size,
+                        artifact,
+                        ".tar",
+                    )?;
+                    let policy = Policy::parse(activation.as_deref());
+                    return apps
+                        .podman
+                        .install(component, artifact, grants, &policy, &SystemGates);
+                }
+                Instruction::Remove {
+                    component,
+                    activation,
+                    ..
+                } if apps.podman.app(component).is_some() => {
+                    let policy = Policy::parse(activation.as_deref());
+                    return apps.podman.remove(component, &policy, &SystemGates);
+                }
+                _ => {}
+            }
+        }
         match (instruction, &mut self.os) {
             (
                 Instruction::Install {
@@ -293,7 +355,13 @@ impl Executor for AgentExecutor {
                 },
                 Some(os),
             ) if *component == os.name => {
-                os.stage(artifact)?;
+                stage(
+                    os.updater.artifacts(),
+                    &os.sources,
+                    os.max_size,
+                    artifact,
+                    ".swu",
+                )?;
                 let policy = Policy::parse(activation.as_deref());
                 match os.updater.install(component, artifact, &policy)? {
                     Progress::Confirmed => Ok(()),

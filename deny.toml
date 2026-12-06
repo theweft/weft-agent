@@ -6,6 +6,20 @@ all-features = true
 [advisories]
 # Any RustSec advisory (vulnerability, unmaintained, yanked) fails the check.
 yanked = "deny"
+# Accepted, all inside zenoh 1.10.2 (the latest release, weft-zenoh only), reviewed 2026-12-06.
+# Drop each as soon as Zenoh updates the dependency.
+ignore = [
+  # lz4_flex 0.10: decompressing invalid data can leak uninitialised memory. Only reachable
+  # through Zenoh's transport compression, which weft-zenoh turns off.
+  { id = "RUSTSEC-2026-0041", reason = "zenoh compression is disabled in weft-zenoh" },
+  # unsafe-libyaml (serde_yaml): Zenoh's YAML config files; weft builds the config in code.
+  { id = "RUSTSEC-2024-0449", reason = "zenoh YAML config parsing is not used" },
+  # Unmaintained, no known vulnerability: humantime (timestamps), paste (a proc macro, build
+  # time only), rustls-pemfile (PEM parsing for TLS files).
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained, no vulnerability; zenoh dependency" },
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained proc macro, build time only; zenoh dependency" },
+  { id = "RUSTSEC-2025-0134", reason = "unmaintained, no vulnerability; zenoh dependency" },
+]
 
 [licenses]
 # Allow list: every licence NOT listed is rejected, including GPL-2.0/3.0, LGPL, AGPL, SSPL,
@@ -23,6 +37,15 @@ allow = [
   "BlueOak-1.0.0",
 ]
 # The list is the policy for all weft repositories; not every licence occurs in every one.
+# Exceptions per crate, never for the trusted core (weft-verifier). All come with Zenoh.
+exceptions = [
+  # Weak, file-level copyleft: green in weft-design docs/03 ("use freely"); used unmodified.
+  { crate = "option-ext", allow = ["MPL-2.0"] },
+  # Apache-2.0 with the LLVM exception (more permissive than Apache-2.0); a build tool.
+  { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+  # Mozilla's CA list as data under the permissive data licence CDLA-Permissive-2.0.
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 unused-allowed-license = "allow"
 confidence-threshold = 0.9
 

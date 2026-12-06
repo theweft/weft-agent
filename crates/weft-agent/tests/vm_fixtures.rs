@@ -11,11 +11,15 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{config, delegation, deployment, key, public_file, sign};
+use common::{
+    absent_deployment, config, delegation, deployment, granted_deployment, key, public_file, sign,
+};
 use weft_verifier::cbor::Value;
 
 /// The artifact digest the VM's install hook receives.
 pub const ARTIFACT: [u8; 32] = [0xa1; 32];
+/// Version 2 of the app, deployed with permission grants (stick 3).
+pub const ARTIFACT_V2: [u8; 32] = [0xb2; 32];
 
 fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
     let (root, site) = (key(1), key(2));
@@ -60,6 +64,14 @@ fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
             ),
         ),
         ("stick2/forged.cose", forged),
+        (
+            "stick3/deploy-v2.cose",
+            sign(
+                &root,
+                &granted_deployment(2, ARTIFACT_V2, &["hw:led.status", "net:plc-line3"]),
+            ),
+        ),
+        ("stick4/remove.cose", sign(&root, &absent_deployment(3))),
     ]
 }
 
@@ -70,6 +82,9 @@ fn vm_fixtures_are_current() {
     for (name, bytes) in fixtures() {
         let path = dir.join(name);
         if regenerate {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
             fs::write(&path, &bytes).unwrap();
         } else {
             assert_eq!(

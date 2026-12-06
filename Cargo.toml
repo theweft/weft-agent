@@ -17,7 +17,13 @@ weft-transport = { version = "=0.0.2", path = "crates/weft-transport" }
 weft-sync = { version = "=0.0.2", path = "crates/weft-sync" }
 weft-decider = { version = "=0.0.2", path = "crates/weft-decider" }
 weft-executor = { version = "=0.0.2", path = "crates/weft-executor" }
+weft-zenoh = { version = "=0.0.2", path = "crates/weft-zenoh" }
 tokio = { version = "=1.54.1", default-features = false }
+# The reference pub/sub transport (weft-design docs/04, docs/15).
+zenoh = { version = "=1.10.2", default-features = false, features = [
+  "transport_tcp",
+  "transport_tls",
+] }
 turmoil = { version = "=0.7.2" }
 ed25519-dalek = { version = "=3.0.0", default-features = false }
 serde_json = "=1.0.154"

@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: 2026 The weft authors
+# SPDX-License-Identifier: MIT
+#
+# The network part of weft-agent: document sync with other nodes over Zenoh. It holds no keys
+# and decides nothing: it reads the decider's documents and report, and writes received
+# documents to the network inbox, which the decider scans (--inbox /var/lib/weft/net-inbox).
+# It gets the network and nothing else: no privileges, a read-only system.
+
+[Unit]
+Description=weft sync (document sync over Zenoh)
+Documentation=https://github.com/theweft/weft-agent
+After=weft-decider.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/weft-agent sync --state-dir /var/lib/weft --net-inbox /var/lib/weft/net-inbox $WEFT_SYNC_ARGS
+# WEFT_TENANT and WEFT_SYNC_ARGS (name, listen/connect endpoints), see sync.env.example.
+EnvironmentFile=/etc/weft/sync.env
+User=weft
+Group=weft
+# The decider's state stays read-only here; only the network inbox is writable.
+StateDirectory=weft/net-inbox
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/weft
+ReadWritePaths=/var/lib/weft/net-inbox
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

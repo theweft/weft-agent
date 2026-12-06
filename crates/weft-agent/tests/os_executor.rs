@@ -77,6 +77,7 @@ fn executor(dir: &Path) -> AgentExecutor {
             public_key: None,
             selection: ["stable,copy1".into(), "stable,copy2".into()],
             default_bootlimit: 3,
+            stream: false,
         },
         UBootEnv {
             printenv: dir.join("bin/fw_printenv"),
@@ -114,6 +115,7 @@ fn executor(dir: &Path) -> AgentExecutor {
             sources: vec![dir.join("usb/artifacts")],
             max_size: 1 << 20,
         }),
+        apps: None,
     };
     executor.resume().unwrap();
     executor

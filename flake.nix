@@ -13,6 +13,12 @@
       url = "github:theweft/weft-verifier";
       flake = false;
     };
+    # The operator tool, to sign documents at build time in VM tests (`apps-vm` signs for image
+    # archives Nix builds). Override like weft-verifier: --override-input weft-cli 'git+file:../weft-cli?shallow=1'
+    weft-cli = {
+      url = "github:theweft/weft-cli";
+      flake = false;
+    };
   };
 
   outputs =
@@ -21,6 +27,7 @@
       nixpkgs,
       rust-overlay,
       weft-verifier,
+      weft-cli,
     }:
     let
       systems = [
@@ -81,6 +88,33 @@
           '';
           meta.mainProgram = "weft-agent";
         };
+
+      # weft-cli, built like the agent: next to the verifier it depends on by path.
+      cli =
+        pkgs:
+        let
+          rust = toolchain pkgs;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
+          src = pkgs.runCommand "weft-cli-src" { } ''
+            mkdir -p $out
+            cp -r ${weft-cli} $out/weft-cli
+            cp -r ${weft-verifier} $out/weft-verifier
+            chmod -R u+w $out
+          '';
+        in
+        rustPlatform.buildRustPackage {
+          pname = "weft-cli";
+          version = "0.0.2";
+          inherit src;
+          buildAndTestSubdir = "weft-cli";
+          cargoRoot = "weft-cli";
+          cargoLock.lockFile = "${weft-cli}/Cargo.lock";
+          doCheck = false;
+          meta.mainProgram = "weft";
+        };
     in
     {
       packages = forLinux (pkgs: {
@@ -93,6 +127,16 @@
           inherit pkgs;
           weft-agent = agent pkgs;
           fixtures = ./tests/vm/fixtures;
+        };
+        sync-vm = import ./tests/vm/sync.nix {
+          inherit pkgs;
+          weft-agent = agent pkgs;
+          fixtures = ./tests/vm/fixtures;
+        };
+        apps-vm = import ./tests/vm/apps.nix {
+          inherit pkgs;
+          weft-agent = agent pkgs;
+          weft-cli = cli pkgs;
         };
       });
 

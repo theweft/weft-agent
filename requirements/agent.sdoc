@@ -437,4 +437,43 @@ Removal and grants are part of the signed desired state (weft-design docs/08); w
 <<<
 SATISFIES: SYS-010
 
+[REQUIREMENT]
+UID: AGT-029
+STATUS: Active
+VERIFICATION: Test
+TITLE: Apps run sandboxed in Podman, widened only by grants
+STATEMENT: >>>
+When an app prefix is configured, the executor shall run each app component as a Podman container under systemd (Quadlet) from its digest-checked image archive, sandboxed by default (read-only root, no new privileges, no capabilities, no network). Permission grants shall widen the sandbox only within the granted tier; a grant the executor does not implement, or one above the granted tier, shall fail the install for good without starting anything. A new version shall replace the running one only when its activation gate is open, and a version that does not stay healthy shall be rolled back to the previous one and fail for good. Removal shall stop the app and delete its unit and images.
+<<<
+RATIONALE: >>>
+Secure by default, unrestricted by explicit grant (weft-design docs/08): what an app may do is part of the signed desired state, and anything the executor cannot enforce must not run.
+<<<
+SATISFIES: SYS-051, SYS-052
+
+[REQUIREMENT]
+UID: AGT-030
+STATUS: Active
+VERIFICATION: Test
+TITLE: Zenoh transport
+STATEMENT: >>>
+The Zenoh adapter shall implement the transport contract over Zenoh sessions on TCP or TLS links: messages published under a weft key reach the nodes subscribed to that key or a prefix of it, delivery is best effort, and messages on invalid keys or above the payload limit are dropped on arrival and refused on publish.
+<<<
+RATIONALE: >>>
+Zenoh is weft's reference pub/sub transport (weft-design docs/04, docs/15); the contract asks only for best effort, so the adapter stays thin.
+<<<
+SATISFIES: SYS-030, SYS-031, SYS-032
+
+[REQUIREMENT]
+UID: AGT-031
+STATUS: Active
+VERIFICATION: Test
+TITLE: Network sync in its own process, sharing only verified documents
+STATEMENT: >>>
+The sync process shall exchange documents with other nodes without keys or decisions of its own: received documents shall reach the decider only through the network inbox, and it shall advertise, serve and forward only documents the decider reported as shareable, never ones it quarantined. Network inbox files shall be removed once the decider has stored or quarantined them.
+<<<
+RATIONALE: >>>
+Privilege separation (weft-design docs/20 §1): the process that talks to the network parses no documents and cannot change decisions; a node cannot be used to spread documents its own verifier rejects (docs/15 §3.2).
+<<<
+SATISFIES: SYS-003, SYS-021
+
 [[/SECTION]]

@@ -26,12 +26,13 @@ test:
 sim seeds="200":
     WEFT_SIM_SEEDS={{seeds}} cargo test --locked --release -p weft-agent --test simulation
 
-# Builds the libraries for the Linux targets (no linker needed for libraries).
+# Builds the libraries for the Linux targets (no linker needed for libraries). Without Zenoh:
+# its config parser's stack guard (psm) needs a C cross compiler, which the Yocto recipe brings.
 targets: (lib-target "x86_64-unknown-linux-gnu") (lib-target "aarch64-unknown-linux-gnu") (lib-target "riscv64gc-unknown-linux-gnu")
 
 [private]
 lib-target target:
-    cargo build --locked --workspace --lib --target {{target}}
+    cargo build --locked --workspace --exclude weft-zenoh --no-default-features --lib --target {{target}}
 
 # Licences, advisories, banned crates, allowed sources.
 deny:
@@ -57,8 +58,9 @@ requirements:
     strictdoc export . --formats=html,reqif-sdoc --output-dir target/requirements
 
 # NixOS VM end-to-end test (Linux with KVM): shipped systemd units, USB sticks, power cut.
-vm:
-    nix build .#checks.$(nix eval --impure --raw --expr builtins.currentSystem).l1-vm --override-input weft-verifier 'git+file:../weft-verifier?shallow=1' -L
+# The NixOS VM tests: `just vm` (all), `just vm sync-vm`.
+vm check="l1-vm apps-vm sync-vm":
+    for c in {{check}}; do nix build .#checks.$(nix eval --impure --raw --expr builtins.currentSystem).$c --override-input weft-verifier 'git+file:../weft-verifier?shallow=1' --override-input weft-cli 'git+file:../weft-cli?shallow=1' -L || exit 1; done
 
 # The VM test with an interactive driver: start_all(), run steps by hand, inspect the VM.
 vm-interactive:
@@ -68,7 +70,8 @@ vm-interactive:
 ci: fmt-check clippy test targets deny licenses typos doc requirements
 
 # Static device binary (musl, linked with the bundled rust-lld): `just device-binary riscv64gc`.
+# Without `weft-agent sync` (Zenoh needs a C cross compiler, see `targets`).
 device-binary arch="riscv64gc":
     RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static" \
-      cargo build --locked --release -p weft-agent --target {{arch}}-unknown-linux-musl
+      cargo build --locked --release -p weft-agent --no-default-features --target {{arch}}-unknown-linux-musl
     @echo target/{{arch}}-unknown-linux-musl/release/weft-agent

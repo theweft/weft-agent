@@ -50,6 +50,11 @@ enum Command {
         #[arg(long, default_value = "/run/weft/executor.sock")]
         executor_socket: PathBuf,
     },
+    /// Network part: document sync with other nodes over Zenoh. No keys, no decisions: received
+    /// documents go to a network inbox the decider scans; only documents the decider reported as
+    /// verified are shared.
+    #[cfg(feature = "zenoh")]
+    Sync(SyncArgs),
     /// Privileged part: performs instructions from the decider, nothing else.
     Executor {
         #[command(flatten)]
@@ -77,9 +82,10 @@ struct DeciderArgs {
     /// State directory: documents, verifier state, executed results.
     #[arg(long, default_value = "/var/lib/weft")]
     state_dir: PathBuf,
-    /// Directory scanned for new documents (e.g. a USB stick); never modified.
-    #[arg(long)]
-    inbox: Option<PathBuf>,
+    /// Directory scanned for new documents (e.g. a USB stick, or the network inbox of weft-agent
+    /// sync); never modified. Repeatable.
+    #[arg(long = "inbox")]
+    inboxes: Vec<PathBuf>,
     /// Directory for report.json (default: <state-dir>/outbox).
     #[arg(long)]
     outbox: Option<PathBuf>,
@@ -92,6 +98,99 @@ struct DeciderArgs {
     /// Seconds between rounds.
     #[arg(long, default_value_t = 10)]
     interval: u64,
+}
+
+#[cfg(feature = "zenoh")]
+#[derive(Args)]
+struct SyncArgs {
+    /// Node name, unique within the tenant (lowercase letters, digits, - and _).
+    #[arg(long)]
+    name: String,
+    /// Tenant of this node.
+    #[arg(long, env = "WEFT_TENANT")]
+    tenant: String,
+    /// The decider's state directory (read only): documents/ and outbox/report.json.
+    #[arg(long, default_value = "/var/lib/weft")]
+    state_dir: PathBuf,
+    /// The decider's report (default: <state-dir>/outbox/report.json).
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// Network inbox for received documents; give it to the decider as --inbox.
+    #[arg(long, default_value = "/var/lib/weft/net-inbox")]
+    net_inbox: PathBuf,
+    /// Zenoh mode: peer, client or router.
+    #[arg(long, default_value = "peer")]
+    mode: String,
+    /// Zenoh endpoint to listen on, e.g. tcp/0.0.0.0:7447 (repeatable).
+    #[arg(long = "listen")]
+    listen: Vec<String>,
+    /// Zenoh endpoint to connect to, e.g. tcp/gateway:7447 (repeatable).
+    #[arg(long = "connect")]
+    connect: Vec<String>,
+    /// Find peers by multicast on the local network as well.
+    #[arg(long)]
+    multicast_scouting: bool,
+    /// Seconds between summaries (anti-entropy) and re-reading the decider's verdicts.
+    #[arg(long, default_value_t = 5)]
+    interval: u64,
+}
+
+/// Runs the sync process until the transport closes.
+///
+/// @relation(AGT-030, AGT-031, scope=function)
+#[cfg(feature = "zenoh")]
+fn sync(args: &SyncArgs) -> Result<(), String> {
+    use weft_agent::net::{SyncConfig, SyncPaths, SyncProcess};
+    use weft_zenoh::{Mode, ZenohConfig, ZenohTransport};
+
+    let mode = match args.mode.as_str() {
+        "peer" => Mode::Peer,
+        "client" => Mode::Client,
+        "router" => Mode::Router,
+        other => return Err(format!("--mode {other}: expected peer, client or router")),
+    };
+    let config = SyncConfig {
+        name: args.name.clone(),
+        tenant: args.tenant.clone(),
+        interval: Duration::from_secs(args.interval.max(1)),
+        limits: weft_sync::Limits::DEFAULT,
+    };
+    let paths = SyncPaths {
+        documents: args.state_dir.join("documents"),
+        report: args
+            .report
+            .clone()
+            .unwrap_or_else(|| args.state_dir.join("outbox/report.json")),
+        inbox: args.net_inbox.clone(),
+    };
+    let keys = SyncProcess::<ZenohTransport>::keys(&config).map_err(|e| e.to_string())?;
+    let zenoh = ZenohConfig {
+        mode,
+        listen: args.listen.clone(),
+        connect: args.connect.clone(),
+        multicast_scouting: args.multicast_scouting,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    runtime.block_on(async {
+        let transport = ZenohTransport::open(&zenoh, &keys)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!(
+            "sync: node {} of {} on zenoh {} (listen {:?}, connect {:?})",
+            config.name,
+            config.tenant,
+            transport.id(),
+            zenoh.listen,
+            zenoh.connect
+        );
+        SyncProcess::new(config, paths, transport)
+            .run()
+            .await
+            .map_err(|e| e.to_string())
+    })
 }
 
 #[derive(Args)]
@@ -113,6 +212,39 @@ struct ExecutorArgs {
     on_remove: Option<String>,
     #[command(flatten)]
     os: OsArgs,
+    #[command(flatten)]
+    apps: AppArgs,
+}
+
+/// Apps as Podman containers under systemd (Quadlet; weft-design docs/08). Off unless
+/// --app-prefix is set. Image archives come from --artifact-source.
+#[derive(Args)]
+struct AppArgs {
+    /// Components below this prefix are apps (e.g. app/ for app/pump).
+    #[arg(long, env = "WEFT_APP_PREFIX")]
+    app_prefix: Option<String>,
+    /// Directory for the apps' artifact store.
+    #[arg(long, env = "WEFT_APP_STATE_DIR", default_value = "/var/lib/weft/apps")]
+    app_state_dir: PathBuf,
+    /// Quadlet unit directory.
+    #[arg(
+        long,
+        env = "WEFT_APP_UNITS",
+        default_value = "/etc/containers/systemd"
+    )]
+    app_units: PathBuf,
+    /// The podman binary.
+    #[arg(long, env = "WEFT_PODMAN", default_value = "podman")]
+    podman: PathBuf,
+    /// The systemctl binary.
+    #[arg(long, env = "WEFT_SYSTEMCTL", default_value = "systemctl")]
+    systemctl: PathBuf,
+    /// Seconds a started app may take to become active.
+    #[arg(long, env = "WEFT_APP_START_TIMEOUT", default_value_t = 120)]
+    app_start_timeout: u64,
+    /// Seconds it must then stay active to count as healthy.
+    #[arg(long, env = "WEFT_APP_HEALTHY_AFTER", default_value_t = 10)]
+    app_healthy_after: u64,
 }
 
 /// OS updates through SWUpdate on U-Boot A/B (weft-design docs/24). Off unless --os-component
@@ -147,6 +279,9 @@ struct OsArgs {
     /// --swupdate-unsigned.
     #[arg(long, env = "WEFT_SWUPDATE_KEY")]
     swupdate_key: Option<PathBuf>,
+    /// Pipe the verified bundle into swupdate -i /dev/stdin instead of passing its path.
+    #[arg(long, env = "WEFT_SWUPDATE_STREAM")]
+    swupdate_stream: bool,
     /// Development only: let SWUpdate install bundles without checking their signature.
     #[arg(long, env = "WEFT_SWUPDATE_UNSIGNED")]
     swupdate_unsigned: bool,
@@ -237,6 +372,7 @@ impl ExecutorArgs {
                             o.swupdate_selection_b.clone(),
                         ],
                         default_bootlimit: 3,
+                        stream: o.swupdate_stream,
                     },
                     UBootEnv {
                         printenv: o.fw_printenv.clone(),
@@ -266,9 +402,11 @@ impl ExecutorArgs {
                 })
             }
         };
+        let apps = self.apps()?;
         let mut executor = AgentExecutor {
             hooks: self.hooks(),
             os,
+            apps,
         };
         executor
             .resume()
@@ -276,10 +414,46 @@ impl ExecutorArgs {
         Ok(executor)
     }
 
+    /// Apps through Podman, when --app-prefix is set.
+    ///
+    /// @relation(AGT-029, scope=function)
+    #[cfg(unix)]
+    fn apps(&self) -> Result<Option<weft_agent::os::Apps>, String> {
+        use weft_executor::artifacts::{ArtifactStore, HostFs};
+        Ok(match &self.apps.app_prefix {
+            None => None,
+            Some(prefix) => {
+                use weft_agent::os::Apps;
+                use weft_executor::podman::{Podman, PodmanConfig};
+                let a = &self.apps;
+                if !prefix.ends_with('/') {
+                    return Err(format!("--app-prefix `{prefix}` must end with /"));
+                }
+                let dir = a.app_state_dir.join("artifacts");
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                Some(Apps {
+                    podman: Podman::new(
+                        PodmanConfig {
+                            podman: a.podman.clone(),
+                            systemctl: a.systemctl.clone(),
+                            units: a.app_units.clone(),
+                            prefix: prefix.clone(),
+                            start_timeout: Duration::from_secs(a.app_start_timeout),
+                            healthy_after: Duration::from_secs(a.app_healthy_after),
+                        },
+                        ArtifactStore::new(HostFs, dir, self.os.artifact_max),
+                    ),
+                    sources: self.os.artifact_sources.clone(),
+                    max_size: self.os.artifact_max,
+                })
+            }
+        })
+    }
+
     #[cfg(not(unix))]
     fn build(&self) -> Result<HookExecutor, String> {
-        if self.os.os_component.is_some() {
-            return Err("OS updates need a Unix system".into());
+        if self.os.os_component.is_some() || self.apps.app_prefix.is_some() {
+            return Err("OS updates and apps need a Unix system".into());
         }
         Ok(self.hooks())
     }
@@ -324,7 +498,7 @@ fn decide(args: &DeciderArgs, executor: impl Executor) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| args.state_dir.join("outbox")),
         state_dir: args.state_dir.clone(),
-        inbox: args.inbox.clone(),
+        inboxes: args.inboxes.clone(),
     };
     let mut agent = OfflineAgent::open(&args.name, anchors, facts, &paths, executor)
         .map_err(|e| e.to_string())?;
@@ -363,6 +537,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 socket: executor_socket,
             },
         ),
+        #[cfg(feature = "zenoh")]
+        Command::Sync(args) => sync(&args),
         #[cfg(unix)]
         Command::Executor { executor, socket } => {
             // Resume first: after a reboot into a new slot this runs the health check.

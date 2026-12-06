@@ -17,6 +17,7 @@ pub mod executor;
 pub mod ipc;
 mod json;
 pub mod keys;
+pub mod net;
 pub mod offline;
 #[cfg(unix)]
 pub mod os;

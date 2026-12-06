@@ -38,6 +38,7 @@ fn serial() -> MutexGuard<'static, ()> {
 
 struct Device {
     dir: PathBuf,
+    stream: bool,
 }
 
 impl Device {
@@ -73,11 +74,12 @@ mv '{env}.tmp' '{env}'
             format!(
                 r#"echo "$@" >> '{d}/swupdate.args'
 if [ -e '{d}/swupdate.fail' ]; then echo "ERROR: hash mismatch in rootfs" >&2; exit 1; fi
+if [ "$2" = /dev/stdin ]; then cat > '{d}/swupdate.stdin'; fi
 "#,
                 d = dir.display()
             ),
         );
-        Device { dir }
+        Device { dir, stream: false }
     }
 
     fn env_file(&self) -> PathBuf {
@@ -136,6 +138,7 @@ if [ -e '{d}/swupdate.fail' ]; then echo "ERROR: hash mismatch in rootfs" >&2; e
                 public_key: Some(PathBuf::from("/etc/swupdate/public.pem")),
                 selection: ["stable,copy1".into(), "stable,copy2".into()],
                 default_bootlimit: 3,
+                stream: self.stream,
             },
             self.uboot(),
         )
@@ -349,4 +352,37 @@ fn an_ignored_environment_write_is_an_error() {
     let error = backend.arm().unwrap_err();
     assert!(error.contains("reported success"), "{error}");
     assert!(error.contains("weft_slot"), "{error}");
+}
+
+/// Streaming: the artifact reaches `swupdate -i /dev/stdin` through a pipe, whole, and a
+/// failing `swupdate` reports its own error even when it stops reading early.
+/// @relation(AGT-023, scope=function)
+#[test]
+fn streaming_pipes_the_artifact_into_swupdate() {
+    let _serial = serial();
+    let mut dev = Device::new("stream");
+    dev.stream = true;
+    // Larger than a pipe buffer, so the copy really runs alongside the tool.
+    let image: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (result, phase, rebooted) = executor_run(&dev, &image, true);
+    assert_eq!(result, Ok(Progress::Rebooting));
+    assert_eq!(phase, Some(Phase::Activating));
+    assert!(rebooted);
+    let calls = dev.swupdate_calls();
+    assert!(
+        calls[0].starts_with("-i /dev/stdin -m -e stable,copy2"),
+        "{calls:?}"
+    );
+    assert_eq!(
+        std::fs::read(dev.dir.join("swupdate.stdin")).unwrap(),
+        image
+    );
+
+    let mut dev = Device::new("stream-fail");
+    dev.stream = true;
+    std::fs::write(dev.dir.join("swupdate.fail"), "").unwrap();
+    let (result, _, rebooted) = executor_run(&dev, &image, true);
+    let error = result.unwrap_err();
+    assert!(error.contains("hash mismatch in rootfs"), "{error}");
+    assert!(!rebooted);
 }

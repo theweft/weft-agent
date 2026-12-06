@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 #
 # L1 end to end on a real system: the shipped systemd units (dist/systemd/), the decider
-# sandboxed as user weft, two read-only USB sticks with signed documents, and a power cut in
-# the middle of a round.
+# sandboxed as user weft, read-only USB sticks with signed documents, a power cut in the middle
+# of a round, then an update with permission grants and a removal (absent deployment) through
+# the hooks.
 #
 #   nix build .#checks.x86_64-linux.l1-vm --override-input weft-verifier 'git+file:../weft-verifier?shallow=1' -L
 {
@@ -32,6 +33,15 @@ let
   installHook = pkgs.writeShellScript "weft-install" ''
     echo "$WEFT_COMPONENT $WEFT_ARTIFACT" >> /var/log/weft-installs.log
     sync /var/log/weft-installs.log
+    # Grants (JSON) for the hook to enforce; only present when the deployment has them.
+    if [ -n "''${WEFT_GRANTS:-}" ]; then
+      echo "$WEFT_COMPONENT $WEFT_GRANTS" >> /var/log/weft-grants.log
+      sync /var/log/weft-grants.log
+    fi
+  '';
+  removeHook = pkgs.writeShellScript "weft-remove" ''
+    echo "$WEFT_COMPONENT" >> /var/log/weft-removals.log
+    sync /var/log/weft-removals.log
   '';
   configHook = pkgs.writeShellScript "weft-reload" ''
     echo "$WEFT_COMPONENT $WEFT_CONFIG_HASH" >> /var/log/weft-configs.log
@@ -50,6 +60,8 @@ pkgs.testers.runNixOSTest {
     virtualisation.qemu.options = [
       "-drive file=${stick "stick1" "WEFT1"},format=raw,if=virtio,readonly=on"
       "-drive file=${stick "stick2" "WEFT2"},format=raw,if=virtio,readonly=on"
+      "-drive file=${stick "stick3" "WEFT3"},format=raw,if=virtio,readonly=on"
+      "-drive file=${stick "stick4" "WEFT4"},format=raw,if=virtio,readonly=on"
     ];
     # Stick 1 is plugged in at boot. (In test VMs, virtualisation.fileSystems replaces fileSystems.)
     virtualisation.fileSystems."/media/weft-usb" = {
@@ -82,6 +94,7 @@ pkgs.testers.runNixOSTest {
       WEFT_CONFIG_DIR=/etc/weft/config
       WEFT_ON_CONFIG=${configHook}
       WEFT_ON_INSTALL=${installHook}
+      WEFT_ON_REMOVE=${removeHook}
     '';
     # Tools the test script itself uses.
     environment.systemPackages = [ pkgs.jq ];
@@ -91,6 +104,7 @@ pkgs.testers.runNixOSTest {
     import hashlib, json, random, re, time
 
     ARTIFACT = "a1" * 32
+    ARTIFACT_V2 = "b2" * 32
 
     def read_json(path):
         return json.loads(device.succeed(f"cat {path}"))
@@ -181,5 +195,26 @@ pkgs.testers.runNixOSTest {
         stored = device.succeed("ls /var/lib/weft/documents").split()
         assert len(stored) == 5, stored  # 4 from stick 1, fleet v2; the forged one is not kept
         assert installs() == [f"app {ARTIFACT}"], installs()
+
+    with subtest("stick 3: an update with permission grants reaches the hook"):
+        insert_stick("WEFT3")
+        device.wait_until_succeeds("test -s /var/log/weft-grants.log", timeout=30)
+        assert installs() == [f"app {ARTIFACT}", f"app {ARTIFACT_V2}"], installs()
+        line = device.succeed("cat /var/log/weft-grants.log").strip()
+        component, grants = line.split(" ", 1)
+        assert component == "app" and json.loads(grants) == ["hw:led.status", "net:plc-line3"], line
+        r = report()
+        assert r["installed"] == {"app": ARTIFACT_V2}, r
+
+    with subtest("stick 4: an absent deployment removes the app, once"):
+        insert_stick("WEFT4")
+        device.wait_until_succeeds("test -s /var/log/weft-removals.log", timeout=30)
+        device.wait_until_succeeds("jq -e '.installed == {}' /var/lib/weft/outbox/report.json", timeout=30)
+        # A few more rounds: removed is removed, the hook does not run again.
+        time.sleep(5)
+        assert device.succeed("cat /var/log/weft-removals.log").splitlines() == ["app"]
+        r = report()
+        assert r["failed"] == [] and r["conflicts"] == [], r
+        assert len(installs()) == 2, installs()
   '';
 }

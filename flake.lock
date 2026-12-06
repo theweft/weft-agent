@@ -20,6 +20,7 @@
       "inputs": {
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
+        "weft-cli": "weft-cli",
         "weft-verifier": "weft-verifier"
       }
     },
@@ -40,6 +41,22 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "weft-cli": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796564668,
+        "narHash": "sha256-cGDkHa4vfbXgDIFvtXPoe1CdzwjnSUHGICm5SzDimHQ=",
+        "owner": "theweft",
+        "repo": "weft-cli",
+        "rev": "ed3fb60676119d97d698847f5145262b93e770e8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "theweft",
+        "repo": "weft-cli",
         "type": "github"
       }
     },

@@ -11,6 +11,8 @@
 pub mod artifacts;
 pub mod gates;
 pub mod os_update;
+#[cfg(unix)]
+pub mod podman;
 pub mod swupdate;
 
 /// SHA-256 of an artifact's bytes.

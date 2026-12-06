@@ -1,8 +1,9 @@
 <h1><img src="https://theweft.org/brand/repos/weft-agent.svg" alt="" width="44" height="44" align="absmiddle"> weft-agent</h1>
 
 > **Status: experimental (0.0.x).** Works offline (L1): inbox directory, decisions, config files,
-> install hook, report, with the decider and executor as separate, sandboxed processes. Document
-> sync tested in a deterministic simulation. No network transports yet.
+> install hook, report, with the decider and executor as separate, sandboxed processes. OS
+> updates through SWUpdate (A/B with U-Boot), apps as Podman containers with signed grants, and
+> document sync between nodes over Zenoh (`weft-agent sync`, first L3 step).
 > Like all of weft, it is built heavily with AI; see
 > [How weft is made](https://github.com/theweft/weft-design#how-weft-is-made).
 
@@ -74,7 +75,30 @@ command or a directory. `weft-agent run` keeps both in one process.
   configuration is one of the two versions, whole; then it converges to the new one, the forged
   document is rejected and not stored, and nothing is installed twice.
 
-Run it with `just vm` (Linux with KVM); CI runs it as a separate job.
+Two more VM tests:
+
+- [tests/vm/apps.nix](tests/vm/apps.nix): apps through Podman and Quadlet (`--app-prefix app/`),
+  with image archives Nix builds and deployments weft-cli signs at build time: sandboxed by
+  default, a volume grant, a reboot, a crashing version rolled back and held, a grant the
+  executor cannot enforce refused, removal.
+- [tests/vm/sync.nix](tests/vm/sync.nix): two machines; the device has no stick and converges
+  from the gateway over Zenoh, catches up after a network partition, and never receives the
+  document the gateway's decider rejected.
+
+Run them with `just vm` (Linux with KVM; `just vm sync-vm` for one); CI runs them as a separate
+job.
+
+### Network sync: the third process
+
+```
+weft-agent sync --name pump-17 --tenant acme --connect tcp/gateway:7447   # user weft, network
+```
+
+It runs the sync protocol over Zenoh and nothing else: received documents go to
+`/var/lib/weft/net-inbox`, which the decider scans (`--inbox /var/lib/weft/net-inbox`); it shares
+only documents the decider's report lists as `shareable`
+([dist/systemd/weft-sync.service](dist/systemd/weft-sync.service)). It is built with the default
+feature `zenoh`; the static device binary leaves it out for now (Zenoh needs a C cross compiler).
 
 ## Crates
 
@@ -82,6 +106,8 @@ Run it with `just vm` (Linux with KVM); CI runs it as a separate job.
 |---|---|
 | [`weft-transport`](crates/weft-transport) | Transport contract (best-effort publish/subscribe, portable topic keys) and a turmoil adapter for simulations |
 | [`weft-sync`](crates/weft-sync) | Document sync without I/O: content-addressed store, push plus anti-entropy pull, pending vs. shared, quarantine, limits |
+| [`weft-zenoh`](crates/weft-zenoh) | The transport contract over Zenoh (TCP and TLS links; peer, client or router mode) |
+| [`weft-executor`](crates/weft-executor) | Artifact store, OS updates (state machine, SWUpdate on U-Boot, activation gates), apps through Podman and Quadlet |
 | [`weft-decider`](crates/weft-decider) | Runs `weft_verifier::step`, saves the state **before** acting (durable, atomic `FileStore`, power-loss tested), drives the executor, classifies documents for sync |
 | [`weft-agent`](crates/weft-agent) | The `weft-agent` binary (L1: inbox, document store, config and install hook executor, report) and the networked node runtime; the simulation and the requirements gate live in its tests |
 

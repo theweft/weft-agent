@@ -1,0 +1,23 @@
+[package]
+name = "weft-zenoh"
+description = "weft transport adapter for Zenoh (weft-design docs/15)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Published files: sources and the licence (repository tests and requirements stay in git).
+include = ["src/**/*.rs", "LICENSE"]
+
+[dependencies]
+weft-transport.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+# Zenoh: EPL-2.0 OR Apache-2.0, used under Apache-2.0. TCP and TLS links only.
+zenoh = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true
