@@ -56,7 +56,7 @@ pub fn config_path(dir: &Path, component: &str) -> Result<PathBuf, ExecError> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
         if !valid {
-            return Err(ExecError(format!(
+            return Err(ExecError::retry(format!(
                 "component `{component}` is not a safe path"
             )));
         }
@@ -89,11 +89,13 @@ fn run_hook(command: &str, env: &[(&str, String)]) -> Result<(), ExecError> {
     }
     let status = cmd
         .status()
-        .map_err(|e| ExecError(format!("hook `{command}`: {e}")))?;
+        .map_err(|e| ExecError::retry(format!("hook `{command}`: {e}")))?;
     if status.success() {
         Ok(())
     } else {
-        Err(ExecError(format!("hook `{command}` failed: {status}")))
+        Err(ExecError::retry(format!(
+            "hook `{command}` failed: {status}"
+        )))
     }
 }
 
@@ -107,21 +109,21 @@ impl Executor for HookExecutor {
                 config,
             } => {
                 if sha256(config) != *hash {
-                    return Err(ExecError(format!(
+                    return Err(ExecError::retry(format!(
                         "config of {component} does not match its hash"
                     )));
                 }
                 let value = cbor::decode(config, &Limits::DEFAULT)
-                    .map_err(|e| ExecError(format!("config of {component}: {e:?}")))?;
+                    .map_err(|e| ExecError::retry(format!("config of {component}: {e:?}")))?;
                 let text = serde_json::to_string_pretty(&json::to_json(&value))
-                    .map_err(|e| ExecError(e.to_string()))?;
+                    .map_err(|e| ExecError::retry(e.to_string()))?;
                 let path = config_path(&self.config_dir, component)?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| ExecError(format!("{}: {e}", parent.display())))?;
+                        .map_err(|e| ExecError::retry(format!("{}: {e}", parent.display())))?;
                 }
                 write_atomic(&StdFs, &path, format!("{text}\n").as_bytes())
-                    .map_err(|e| ExecError(format!("{}: {e}", path.display())))?;
+                    .map_err(|e| ExecError::retry(format!("{}: {e}", path.display())))?;
                 if let Some(hook) = &self.on_config {
                     run_hook(
                         hook,
@@ -137,18 +139,26 @@ impl Executor for HookExecutor {
             Instruction::Install {
                 component,
                 artifact,
+                activation,
+                ..
             } => {
                 let hook = self
                     .on_install
                     .as_ref()
-                    .ok_or_else(|| ExecError("no install hook configured".into()))?;
-                run_hook(
-                    hook,
-                    &[
-                        ("WEFT_COMPONENT", component.clone()),
-                        ("WEFT_ARTIFACT", hex(artifact)),
-                    ],
-                )
+                    .ok_or_else(|| ExecError::retry("no install hook configured"))?;
+                let mut env = vec![
+                    ("WEFT_COMPONENT", component.clone()),
+                    ("WEFT_ARTIFACT", hex(artifact)),
+                ];
+                // The hook installs and activates by itself, so it gets the signed policy to
+                // honour (JSON); the OS updater evaluates it itself.
+                if let Some(policy) = activation {
+                    let value = cbor::decode(policy, &Limits::DEFAULT).map_err(|e| {
+                        ExecError::retry(format!("activation policy of {component}: {e:?}"))
+                    })?;
+                    env.push(("WEFT_ACTIVATION", json::to_json(&value).to_string()));
+                }
+                run_hook(hook, &env)
             }
         }
     }

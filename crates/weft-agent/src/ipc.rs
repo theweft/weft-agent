@@ -8,13 +8,14 @@
 //!
 //! ```text
 //! request  = [0, component, config-hash, config]     ; apply configuration
-//!          / [1, component, artifact-digest]          ; install an artifact
-//! response = [0] / [1, error-text]
+//!          / [1, component, artifact-digest, activation / null]  ; install an artifact
+//! response = [0] / [1, error-text] / [2, error-text]  ; done, try again later, failed for good
 //! frame    = u32 big-endian length, then deterministic CBOR (at most 1 MiB)
 //! ```
 //!
 //! The executor re-checks what it can: the configuration hash, and the component name before
-//! it becomes a path. Hooks and directories are the executor's own configuration; the decider
+//! it becomes a path. The activation policy is the signed one the verifier passed on (opaque
+//! CBOR); the deployment documents an install came from stay with the decider. Hooks and directories are the executor's own configuration; the decider
 //! cannot name a command. Access to the socket is controlled by its file permissions (the
 //! systemd units in `dist/systemd/`).
 
@@ -82,10 +83,15 @@ pub fn encode_request(instruction: &Instruction) -> Value {
         Instruction::Install {
             component,
             artifact,
+            activation,
+            ..
         } => Value::Array(vec![
             Value::Int(1),
             Value::text(component),
             Value::Bytes(artifact.to_vec()),
+            activation
+                .as_ref()
+                .map_or(Value::Null, |a| Value::Bytes(a.clone())),
         ]),
     }
 }
@@ -98,7 +104,7 @@ pub fn encode_request(instruction: &Instruction) -> Value {
 ///
 /// @relation(AGT-017, scope=function)
 pub fn decode_request(value: &Value) -> Result<Instruction, ExecError> {
-    let refuse = |why: &str| ExecError(format!("refused request: {why}"));
+    let refuse = |why: &str| ExecError::retry(format!("refused request: {why}"));
     let Value::Array(parts) = value else {
         return Err(refuse("not an array"));
     };
@@ -124,9 +130,15 @@ pub fn decode_request(value: &Value) -> Result<Instruction, ExecError> {
                 config: config.clone(),
             })
         }
-        [Value::Int(1), Value::Text(component), artifact] => Ok(Instruction::Install {
+        [Value::Int(1), Value::Text(component), artifact, activation] => Ok(Instruction::Install {
             component: component.clone(),
             artifact: digest(artifact)?,
+            deployments: Vec::new(),
+            activation: match activation {
+                Value::Null => None,
+                Value::Bytes(a) => Some(a.clone()),
+                _ => return Err(refuse("activation must be bytes or null")),
+            },
         }),
         _ => Err(refuse("unknown request")),
     }
@@ -142,16 +154,18 @@ pub struct SocketExecutor {
 impl Executor for SocketExecutor {
     /// @relation(AGT-017, AGT-019, scope=function)
     fn execute(&mut self, instruction: &Instruction) -> Result<(), ExecError> {
-        let failed = |e: io::Error| ExecError(format!("executor {}: {e}", self.socket.display()));
+        let failed =
+            |e: io::Error| ExecError::retry(format!("executor {}: {e}", self.socket.display()));
         let mut stream = UnixStream::connect(&self.socket).map_err(failed)?;
         write_frame(&mut stream, &encode_request(instruction)).map_err(failed)?;
         let response = read_frame(&mut stream)
             .map_err(failed)?
-            .ok_or_else(|| ExecError("executor closed the connection".into()))?;
+            .ok_or_else(|| ExecError::retry("executor closed the connection"))?;
         match response.as_array() {
             Some([Value::Int(0)]) => Ok(()),
-            Some([Value::Int(1), Value::Text(error)]) => Err(ExecError(error.clone())),
-            _ => Err(ExecError("malformed response from the executor".into())),
+            Some([Value::Int(1), Value::Text(error)]) => Err(ExecError::retry(error.clone())),
+            Some([Value::Int(2), Value::Text(error)]) => Err(ExecError::permanent(error.clone())),
+            _ => Err(ExecError::retry("malformed response from the executor")),
         }
     }
 }
@@ -198,7 +212,10 @@ pub fn serve_connection(stream: &mut UnixStream, inner: &mut impl Executor) -> i
         let result = decode_request(&request).and_then(|i| inner.execute(&i));
         let response = match result {
             Ok(()) => Value::Array(vec![Value::Int(0)]),
-            Err(e) => Value::Array(vec![Value::Int(1), Value::text(&e.0)]),
+            Err(e) => Value::Array(vec![
+                Value::Int(if e.permanent { 2 } else { 1 }),
+                Value::text(&e.message),
+            ]),
         };
         write_frame(stream, &response)?;
     }

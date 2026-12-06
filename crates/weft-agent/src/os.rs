@@ -12,9 +12,12 @@
 //!   health check and confirms or rejects (possibly rebooting again).
 //! - **Health check:** the listed systemd units must become `active` and the optional command
 //!   must succeed, within the timeout.
-//! - **Activation** reboots with the configured command. The instruction then reports an error
-//!   ("activating"), so it is not recorded as executed; after the reboot the same `Install`
-//!   returns success once the update is confirmed.
+//! - **Activation** waits for the deployment's signed activation gate (`weft_executor::gates`):
+//!   the UTC time from the system clock, inhibitor locks from logind. While it is closed the
+//!   instruction reports "waiting for activation" (try again next round); once it opens the
+//!   executor reboots with the configured command and reports "activating". Either way it is not
+//!   recorded as executed; after the reboot the same `Install` returns success once the update
+//!   is confirmed. An install that failed or was rolled back is reported as failed for good.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use weft_decider::{ExecError, Executor};
 use weft_executor::artifacts::HostFs;
+use weft_executor::gates::{GateEnv, Policy};
 use weft_executor::os_update::{Host, OsUpdater, Progress};
 use weft_executor::swupdate::{Swupdate, UBootEnv};
 use weft_verifier::Instruction;
@@ -80,6 +84,67 @@ fn sh_until(command: &str, deadline: Instant) -> Result<(), String> {
             Err(e) => return Err(format!("`{command}`: {e}")),
         }
     }
+}
+
+/// Before this (2026-01-01 UTC) the system clock is taken as unset: time windows stay closed.
+const CLOCK_FLOOR: u64 = 1_767_225_600;
+
+impl GateEnv for SystemdHost {
+    /// @relation(AGT-025, scope=function)
+    fn utc_minute(&self) -> Option<u16> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        (now >= CLOCK_FLOOR).then(|| u16::try_from(now % 86_400 / 60).unwrap_or(0))
+    }
+
+    /// Asks logind (`ListInhibitors` through `busctl`) for locks in block mode on shutdown.
+    /// @relation(AGT-025, scope=function)
+    fn shutdown_inhibitors(&self) -> Result<Vec<String>, String> {
+        let out = Command::new("busctl")
+            .args([
+                "--json=short",
+                "call",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "ListInhibitors",
+            ])
+            .output()
+            .map_err(|e| format!("busctl: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "busctl: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        blocking_shutdown(&out.stdout)
+    }
+}
+
+/// The shutdown blockers in `busctl --json=short` output of `ListInhibitors`
+/// (`a(ssssuu)`: what, who, why, mode, uid, pid).
+///
+/// # Errors
+///
+/// When the output is not what logind returns.
+pub fn blocking_shutdown(json: &[u8]) -> Result<Vec<String>, String> {
+    let reply: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| format!("logind reply: {e}"))?;
+    let locks = reply
+        .get("data")
+        .and_then(|d| d.get(0))
+        .and_then(serde_json::Value::as_array)
+        .ok_or("logind reply without inhibitor list")?;
+    Ok(locks
+        .iter()
+        .filter_map(|lock| {
+            let field = |i: usize| lock.get(i).and_then(serde_json::Value::as_str);
+            let blocks = field(0)?.split(':').any(|w| w == "shutdown") && field(3)? == "block";
+            blocks.then(|| format!("{} ({})", field(1).unwrap_or("?"), field(2).unwrap_or("")))
+        })
+        .collect())
 }
 
 impl Host for SystemdHost {
@@ -142,7 +207,7 @@ impl OsComponent {
         let store = self.updater.artifacts();
         if store
             .contains(digest)
-            .map_err(|e| ExecError(e.to_string()))?
+            .map_err(|e| ExecError::retry(e.to_string()))?
         {
             return Ok(());
         }
@@ -160,11 +225,11 @@ impl OsComponent {
                 {
                     return store
                         .put(&bytes, digest)
-                        .map_err(|e| ExecError(format!("staging {name}: {e}")));
+                        .map_err(|e| ExecError::retry(format!("staging {name}: {e}")));
                 }
             }
         }
-        Err(ExecError(format!(
+        Err(ExecError::retry(format!(
             "artifact {name} not found in {:?}",
             self.sources
         )))
@@ -212,14 +277,21 @@ impl Executor for AgentExecutor {
                 Instruction::Install {
                     component,
                     artifact,
+                    activation,
+                    ..
                 },
                 Some(os),
             ) if *component == os.name => {
                 os.stage(artifact)?;
-                match os.updater.install(component, artifact)? {
+                let policy = Policy::parse(activation.as_deref());
+                match os.updater.install(component, artifact, &policy)? {
                     Progress::Confirmed => Ok(()),
-                    Progress::Rebooting => Err(ExecError(format!(
+                    Progress::Rebooting => Err(ExecError::retry(format!(
                         "activating {}: rebooting into the new slot",
+                        hex(artifact)
+                    ))),
+                    Progress::Waiting(closed) => Err(ExecError::retry(format!(
+                        "waiting for activation of {}: {closed}",
                         hex(artifact)
                     ))),
                 }

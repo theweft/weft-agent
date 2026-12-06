@@ -33,6 +33,7 @@ use weft_decider::{ExecError, FileStore, Fs, StateStore};
 use weft_verifier::cbor::{self, Limits, Value};
 
 use crate::artifacts::{ArtifactError, ArtifactStore, FreeSpace};
+use crate::gates::{GateEnv, Policy};
 use crate::{Digest, hex};
 
 /// What the bootloader says about updates.
@@ -88,8 +89,8 @@ pub trait OsBackend {
     fn reject(&mut self) -> Result<(), String>;
 }
 
-/// The device around the updater: reboots and the health check.
-pub trait Host {
+/// The device around the updater: reboots, the health check, and what activation gates look at.
+pub trait Host: GateEnv {
     /// Requests a reboot. The process may end at any point after this.
     fn reboot(&mut self);
 
@@ -107,7 +108,7 @@ pub trait Host {
 pub enum Phase {
     /// Writing the inactive slot.
     Installing,
-    /// Slot written and armed; waiting for activation.
+    /// Slot written, not armed; waiting for the activation gate.
     Installed,
     /// Reboot requested.
     Activating,
@@ -171,12 +172,15 @@ pub struct Record {
 }
 
 /// What an [`OsUpdater::install`] call achieved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     /// The artifact runs and is confirmed.
     Confirmed,
     /// A reboot was requested; the update continues after it ([`OsUpdater::resume`]).
     Rebooting,
+    /// Written to the inactive slot; the activation gate is closed, for this reason. Calling
+    /// [`OsUpdater::install`] again checks it again.
+    Waiting(String),
 }
 
 fn encode(records: &BTreeMap<String, Record>) -> Vec<u8> {
@@ -217,7 +221,7 @@ fn decode(bytes: &[u8]) -> Option<BTreeMap<String, Record>> {
 }
 
 fn err(context: &str, e: impl fmt::Display) -> ExecError {
-    ExecError(format!("{context}: {e}"))
+    ExecError::retry(format!("{context}: {e}"))
 }
 
 /// OS updates through an [`OsBackend`], persisted in a [`FileStore`].
@@ -255,7 +259,7 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
         let records = match store.load().map_err(|e| err("update state", e.0))? {
             None => BTreeMap::new(),
             Some(bytes) => {
-                decode(&bytes).ok_or_else(|| ExecError("update state is damaged".into()))?
+                decode(&bytes).ok_or_else(|| ExecError::retry("update state is damaged"))?
             }
         };
         Ok(Self {
@@ -321,8 +325,9 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
         let mut progress = None;
         for (component, record) in pending {
             if let Some(p) = self.after_boot(&component, &record)? {
+                let rebooting = p == Progress::Rebooting;
                 progress = Some(p);
-                if p == Progress::Rebooting {
+                if rebooting {
                     break;
                 }
             }
@@ -384,7 +389,7 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
                 self.set(component, artifact, Phase::RolledBack, reason)?;
                 Ok(None)
             }
-            (phase, state) => Err(ExecError(format!(
+            (phase, state) => Err(ExecError::retry(format!(
                 "update of {component} is {phase} but the bootloader says {state:?}"
             ))),
         }
@@ -412,27 +417,33 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
     /// # Errors
     ///
     /// When the artifact is missing or damaged (retry after fetching it again), when the
-    /// install failed or the update was rolled back on this device (final: the same artifact is
-    /// not tried again), or when state cannot be saved.
-    /// @relation(AGT-021, scope=function)
-    pub fn install(&mut self, component: &str, artifact: &Digest) -> Result<Progress, ExecError> {
+    /// install failed or the update was rolled back on this device (final, a permanent
+    /// [`ExecError`]: the same artifact is not tried again), or when state cannot be saved.
+    /// An install waiting for its activation gate is [`Progress::Waiting`], not an error.
+    /// @relation(AGT-021, AGT-025, scope=function)
+    pub fn install(
+        &mut self,
+        component: &str,
+        artifact: &Digest,
+        policy: &Policy,
+    ) -> Result<Progress, ExecError> {
         if let Some(record) = self.records.get(component).cloned() {
             if record.artifact == *artifact {
                 match record.phase {
                     Phase::Confirmed => return Ok(Progress::Confirmed),
                     Phase::Failed | Phase::RolledBack => {
-                        return Err(ExecError(format!(
+                        return Err(ExecError::permanent(format!(
                             "{} {} on this device: {}",
                             hex(artifact),
                             record.phase,
                             record.error.as_deref().unwrap_or("no reason recorded")
                         )));
                     }
-                    Phase::Installed => return self.activate(component, *artifact),
+                    Phase::Installed => return self.activate(component, *artifact, policy),
                     Phase::Activating | Phase::Testing | Phase::Rejected => {
                         return match self.after_boot(component, &record)? {
                             Some(progress) => Ok(progress),
-                            None => self.install(component, artifact),
+                            None => self.install(component, artifact, policy),
                         };
                     }
                     Phase::Installing => {}
@@ -460,14 +471,24 @@ impl<F: Fs + FreeSpace + Clone, B: OsBackend, H: Host> OsUpdater<F, B, H> {
         if let Err(reason) = self.backend.install(&path) {
             let reason = format!("install failed: {reason}");
             self.set(component, *artifact, Phase::Failed, Some(reason.clone()))?;
-            return Err(ExecError(reason));
+            return Err(ExecError::permanent(reason));
         }
         self.set(component, *artifact, Phase::Installed, None)?;
-        self.activate(component, *artifact)
+        self.activate(component, *artifact, policy)
     }
 
-    /// Activation: the gates (docs/24 §3.5) come here; in step 1 the gate is always open.
-    fn activate(&mut self, component: &str, artifact: Digest) -> Result<Progress, ExecError> {
+    /// Activation behind the gate (docs/24 §3.5): while it is closed the slot stays written but
+    /// unarmed, so neither a power cut nor a reboot for another reason boots it.
+    /// @relation(AGT-025, scope=function)
+    fn activate(
+        &mut self,
+        component: &str,
+        artifact: Digest,
+        policy: &Policy,
+    ) -> Result<Progress, ExecError> {
+        if let Err(closed) = policy.check(&self.host) {
+            return Ok(Progress::Waiting(closed));
+        }
         self.set(component, artifact, Phase::Activating, None)?;
         self.arm_and_reboot()?;
         Ok(Progress::Rebooting)

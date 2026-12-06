@@ -153,3 +153,117 @@ fn forged_documents_are_quarantined_and_valid_ones_shared() {
     assert_eq!(quarantine, expected);
     assert_eq!(outcome.shareable, vec![sha256(&doc)]);
 }
+
+fn signed_deployment(version: i64, artifact: [u8; 32]) -> Vec<u8> {
+    let (sk, pk) = root();
+    let payload = cbor::encode(&Value::map([
+        ("v", Value::Int(1)),
+        ("type", Value::text("deployment")),
+        ("tenant", Value::text("acme")),
+        ("issued_at", Value::Int(1)),
+        ("priority", Value::Int(10)),
+        ("component", Value::text("os")),
+        ("version", Value::Int(version)),
+        ("artifact", Value::Bytes(artifact.to_vec())),
+    ]))
+    .unwrap();
+    let protected = cose::protected_header(pk.alg.cose_id(), &pk.key_id()).unwrap();
+    let tbs = cose::sig_structure(&protected, &payload).unwrap();
+    cose::encode_sign1(&protected, &payload, &sk.sign(&tbs).to_bytes()).unwrap()
+}
+
+/// Fails every install for good (as a rolled-back update does), counting the attempts.
+struct Rollback(Rc<RefCell<u32>>);
+
+impl Executor for Rollback {
+    fn execute(&mut self, _: &Instruction) -> Result<(), ExecError> {
+        *self.0.borrow_mut() += 1;
+        Err(ExecError::permanent("rolled back"))
+    }
+}
+
+/// An install that failed for good is held, round after round, until a newer deployment
+/// chooses it (even the same artifact); a restored failed set holds it across restarts.
+/// @relation(AGT-026, scope=function)
+#[test]
+fn an_install_that_failed_for_good_waits_for_a_newer_deployment() {
+    let (_, pk) = root();
+    let anchors = vec![TrustAnchor {
+        tenant: "acme".into(),
+        key: pk,
+    }];
+    let facts = DeviceFacts {
+        tenant: "acme".into(),
+        ..DeviceFacts::default()
+    };
+    let disk = Rc::new(RefCell::new(Disk::default()));
+    let attempts = Rc::new(RefCell::new(0));
+    let mut d = Decider::new(
+        anchors.clone(),
+        facts.clone(),
+        Store(disk.clone()),
+        Rollback(attempts.clone()),
+    )
+    .unwrap();
+    let v1 = signed_deployment(1, [9; 32]);
+
+    let out = d.decide(&[&v1]).unwrap();
+    assert_eq!(out.failed.len(), 1);
+    assert!(out.failed[0].1.permanent);
+    assert_eq!(*attempts.borrow(), 1);
+    assert!(d.failed().contains(&sha256(&v1)));
+
+    let out = d.decide(&[&v1]).unwrap();
+    assert!(out.failed.is_empty());
+    assert_eq!(out.held.len(), 1);
+    assert_eq!(*attempts.borrow(), 1, "not tried again");
+
+    // After a restart, with the failed set restored, it is still held.
+    let failed = d.failed().clone();
+    let mut d = Decider::new(anchors, facts, Store(disk), Rollback(attempts.clone())).unwrap();
+    d.set_failed(failed);
+    let out = d.decide(&[&v1]).unwrap();
+    assert_eq!(out.held.len(), 1);
+    assert_eq!(*attempts.borrow(), 1);
+
+    // A newer deployment of the same artifact is a retry.
+    let v2 = signed_deployment(2, [9; 32]);
+    let out = d.decide(&[&v1, &v2]).unwrap();
+    assert!(out.held.is_empty());
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(*attempts.borrow(), 2);
+}
+
+/// A failure the next round may get past (a closed gate, a missing artifact) is tried again.
+/// @relation(AGT-026, scope=function)
+#[test]
+fn a_retryable_failure_is_tried_again() {
+    struct Later(Rc<RefCell<u32>>);
+    impl Executor for Later {
+        fn execute(&mut self, _: &Instruction) -> Result<(), ExecError> {
+            *self.0.borrow_mut() += 1;
+            Err(ExecError::retry("waiting for activation"))
+        }
+    }
+    let (_, pk) = root();
+    let attempts = Rc::new(RefCell::new(0));
+    let mut d = Decider::new(
+        vec![TrustAnchor {
+            tenant: "acme".into(),
+            key: pk,
+        }],
+        DeviceFacts {
+            tenant: "acme".into(),
+            ..DeviceFacts::default()
+        },
+        Store(Rc::new(RefCell::new(Disk::default()))),
+        Later(attempts.clone()),
+    )
+    .unwrap();
+    let v1 = signed_deployment(1, [9; 32]);
+    d.decide(&[&v1]).unwrap();
+    let out = d.decide(&[&v1]).unwrap();
+    assert!(out.held.is_empty());
+    assert_eq!(*attempts.borrow(), 2);
+    assert!(d.failed().is_empty());
+}

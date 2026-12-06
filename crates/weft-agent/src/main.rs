@@ -229,7 +229,7 @@ impl ExecutorArgs {
                     backend,
                     host,
                 )
-                .map_err(|e| e.0)?;
+                .map_err(|e| e.message)?;
                 Some(OsComponent {
                     name: name.clone(),
                     updater,
@@ -244,7 +244,7 @@ impl ExecutorArgs {
         };
         executor
             .resume()
-            .map_err(|e| format!("resuming the OS update: {}", e.0))?;
+            .map_err(|e| format!("resuming the OS update: {}", e.message))?;
         Ok(executor)
     }
 

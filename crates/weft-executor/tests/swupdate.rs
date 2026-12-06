@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use weft_executor::artifacts::{ArtifactStore, HostFs, parse_df};
+use weft_executor::gates::{GateEnv, Policy};
 use weft_executor::os_update::{BootState, Host, OsBackend, OsUpdater, Phase, Progress};
 use weft_executor::swupdate::{BootEnv, Swupdate, SwupdateConfig, UBootEnv};
 use weft_verifier::crypto::sha256;
@@ -154,6 +155,15 @@ struct TestHost {
     rebooted: Rc<Cell<bool>>,
 }
 
+impl GateEnv for TestHost {
+    fn utc_minute(&self) -> Option<u16> {
+        None
+    }
+    fn shutdown_inhibitors(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
 impl Host for TestHost {
     fn reboot(&mut self) {
         self.rebooted.set(true);
@@ -192,8 +202,10 @@ fn executor_run(
     .unwrap();
     let result = match updater.resume() {
         Ok(Some(Progress::Rebooting)) => Ok(Progress::Rebooting),
-        Ok(_) => updater.install("os", &digest).map_err(|e| e.0),
-        Err(e) => Err(e.0),
+        Ok(_) => updater
+            .install("os", &digest, &Policy::default())
+            .map_err(|e| e.message),
+        Err(e) => Err(e.message),
     };
     let phase = updater.record("os").map(|r| r.phase);
     (result, phase, rebooted.get())

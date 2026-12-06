@@ -12,7 +12,9 @@
 //! - a good image ends `Confirmed` and running, with the bootloader idle;
 //! - a bad or hanging image ends `RolledBack`, with the old image running;
 //! - an image that fails its health check is never confirmed;
-//! - the device never gets stuck (bounded number of boots).
+//! - the device never gets stuck (bounded number of boots);
+//! - behind an activation gate (an app holding an inhibitor lock for some rounds), the new slot
+//!   is never armed before the gate opens, power cuts while waiting included.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,6 +34,7 @@ use std::time::Duration;
 use turmoil::fs::shim::std::fs as simfs;
 use weft_decider::{Fs, write_atomic};
 use weft_executor::artifacts::{ArtifactStore, FreeSpace};
+use weft_executor::gates::{Gate, GateEnv, Policy};
 use weft_executor::os_update::{BootState, Host, OsBackend, OsUpdater, Phase, Progress};
 use weft_verifier::crypto::sha256;
 
@@ -173,6 +176,16 @@ fn bootloader() -> Vec<u8> {
 
 struct FakeBackend {
     fs: SimFs,
+    gate: GateStory,
+}
+
+/// The activation gate's story across boots: how many more checks an inhibitor lock is held
+/// for, whether the gate has opened, and whether a slot was armed before it did.
+#[derive(Clone, Default)]
+struct GateStory {
+    inhibited: Rc<Cell<u32>>,
+    opened: Rc<Cell<bool>>,
+    armed_early: Rc<Cell<bool>>,
 }
 
 impl OsBackend for FakeBackend {
@@ -188,6 +201,9 @@ impl OsBackend for FakeBackend {
         env.save(&self.fs).map_err(e)
     }
     fn arm(&mut self) -> Result<(), String> {
+        if !self.gate.opened.get() {
+            self.gate.armed_early.set(true);
+        }
         let mut env = Env::load(&self.fs).map_err(|e| e.to_string())?;
         env.ustate = 1;
         env.save(&self.fs).map_err(|e| e.to_string())
@@ -225,6 +241,23 @@ struct FakeHost {
     running: Vec<u8>,
     reboot: Rc<Cell<bool>>,
     health_checks: HealthLog,
+    gate: GateStory,
+}
+
+impl GateEnv for FakeHost {
+    fn utc_minute(&self) -> Option<u16> {
+        Some(0)
+    }
+    fn shutdown_inhibitors(&self) -> Result<Vec<String>, String> {
+        let left = self.gate.inhibited.get();
+        if left > 0 {
+            self.gate.inhibited.set(left - 1);
+            Ok(vec!["batch (a run is in progress)".into()])
+        } else {
+            self.gate.opened.set(true);
+            Ok(Vec::new())
+        }
+    }
 }
 
 impl Host for FakeHost {
@@ -258,6 +291,7 @@ struct Outcome {
     env: Env,
     boots: u32,
     confirmed_unhealthy: bool,
+    armed_early: bool,
 }
 
 fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
@@ -270,8 +304,10 @@ fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
     }
 }
 
+/// One update of `kind`, with an inhibitor lock held for the first `inhibited` gate checks (0:
+/// no gate).
 #[allow(clippy::too_many_lines)]
-fn run(seed: u64, kind: Kind) -> Outcome {
+fn run(seed: u64, kind: Kind, inhibited: u32) -> Outcome {
     let mut next = rng(seed);
     let image: Vec<u8> = match kind {
         Kind::Good => b"good v2".to_vec(),
@@ -286,6 +322,16 @@ fn run(seed: u64, kind: Kind) -> Outcome {
     let done: Rc<RefCell<Option<Final>>> = Rc::new(RefCell::new(None));
     let health_checks = Rc::new(RefCell::new(Vec::new()));
     let boots = Rc::new(Cell::new(0u32));
+    let gate = GateStory::default();
+    gate.inhibited.set(inhibited);
+    gate.opened.set(inhibited == 0);
+    let policy = if inhibited == 0 {
+        Policy::default()
+    } else {
+        Policy {
+            gates: vec![Gate::NoInhibitors],
+        }
+    };
 
     let mut builder = turmoil::Builder::new();
     builder
@@ -296,24 +342,28 @@ fn run(seed: u64, kind: Kind) -> Outcome {
     let mut sim = builder.build();
 
     {
-        let (budget, reboot, crashed, done, health_checks, boots) = (
+        let (budget, reboot, crashed, done, health_checks, boots, gate, policy) = (
             budget.clone(),
             reboot.clone(),
             crashed.clone(),
             done.clone(),
             health_checks.clone(),
             boots.clone(),
+            gate.clone(),
+            policy.clone(),
         );
         sim.host("device", move || {
             let fs = SimFs {
                 budget: budget.clone(),
             };
-            let (reboot, crashed, done, health_checks, boots) = (
+            let (reboot, crashed, done, health_checks, boots, gate, policy) = (
                 reboot.clone(),
                 crashed.clone(),
                 done.clone(),
                 health_checks.clone(),
                 boots.clone(),
+                gate.clone(),
+                policy.clone(),
             );
             let image = image.clone();
             let budget = budget.clone();
@@ -346,8 +396,12 @@ fn run(seed: u64, kind: Kind) -> Outcome {
                     running,
                     reboot: reboot.clone(),
                     health_checks,
+                    gate: gate.clone(),
                 };
-                let backend = FakeBackend { fs: fs.clone() };
+                let backend = FakeBackend {
+                    fs: fs.clone(),
+                    gate,
+                };
                 let mut updater = OsUpdater::open(
                     fs.clone(),
                     "/var/lib/weft/os-update",
@@ -355,17 +409,26 @@ fn run(seed: u64, kind: Kind) -> Outcome {
                     backend,
                     host,
                 )
-                .map_err(|e| io::Error::other(e.0))?;
-                if updater.resume().map_err(|e| io::Error::other(e.0))? == Some(Progress::Rebooting)
+                .map_err(|e| io::Error::other(e.message))?;
+                if updater.resume().map_err(|e| io::Error::other(e.message))?
+                    == Some(Progress::Rebooting)
                 {
                     return Ok(());
                 }
-                let result = updater.install("os", &digest);
-                if budget.get() == Some(0) {
-                    return Err("power cut".into());
-                }
+                // Rounds: while the gate is closed the agent tries again a little later.
+                let result = loop {
+                    let result = updater.install("os", &digest, &policy);
+                    if budget.get() == Some(0) {
+                        return Err("power cut".into());
+                    }
+                    if let Ok(Progress::Waiting(_)) = result {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    break result;
+                };
                 match result {
-                    Ok(Progress::Rebooting) => {}
+                    Ok(Progress::Rebooting | Progress::Waiting(_)) => {}
                     Ok(Progress::Confirmed) | Err(_) => {
                         let steady = SimFs::steady();
                         let env = Env::load(&steady)?;
@@ -408,6 +471,7 @@ fn run(seed: u64, kind: Kind) -> Outcome {
                 env,
                 boots: boots.get(),
                 confirmed_unhealthy,
+                armed_early: gate.armed_early.get(),
             };
         }
         // An error is the device stopping at a power cut; keep stepping.
@@ -428,7 +492,7 @@ fn seeds() -> u64 {
 #[test]
 fn a_good_image_is_confirmed_through_power_cuts() {
     for seed in 0..seeds() {
-        let o = run(seed, Kind::Good);
+        let o = run(seed, Kind::Good, 0);
         assert_eq!(o.phase, Some(Phase::Confirmed), "seed {seed}: {o:?}");
         assert_eq!(o.running, b"good v2", "seed {seed}: {o:?}");
         assert_eq!(o.env.ustate, 0, "seed {seed}: {o:?}");
@@ -439,7 +503,7 @@ fn a_good_image_is_confirmed_through_power_cuts() {
 #[test]
 fn an_image_failing_its_health_check_rolls_back() {
     for seed in 0..seeds() {
-        let o = run(seed, Kind::Bad);
+        let o = run(seed, Kind::Bad, 0);
         assert_eq!(o.phase, Some(Phase::RolledBack), "seed {seed}: {o:?}");
         assert_eq!(o.running, b"good v1", "seed {seed}: {o:?}");
         assert!(!o.confirmed_unhealthy, "seed {seed}: {o:?}");
@@ -450,9 +514,25 @@ fn an_image_failing_its_health_check_rolls_back() {
 #[test]
 fn an_image_that_hangs_before_weft_runs_is_rolled_back_by_the_bootloader() {
     for seed in 0..seeds() {
-        let o = run(seed, Kind::Hang);
+        let o = run(seed, Kind::Hang, 0);
         assert_eq!(o.phase, Some(Phase::RolledBack), "seed {seed}: {o:?}");
         assert_eq!(o.running, b"good v1", "seed {seed}: {o:?}");
         assert!(o.boots > BOOT_LIMIT, "seed {seed}: {o:?}");
+    }
+}
+
+/// An app holds an inhibitor lock for 1 to 5 gate checks, with power cuts on the way: the slot
+/// is armed only after the gate opens, and the update then completes.
+/// @relation(AGT-025, scope=function)
+#[test]
+fn a_gated_update_is_not_armed_before_its_gate_opens() {
+    for seed in 0..seeds() {
+        let o = run(seed, Kind::Good, 1 + (seed % 5) as u32);
+        assert!(
+            !o.armed_early,
+            "seed {seed}: armed before the gate opened: {o:?}"
+        );
+        assert_eq!(o.phase, Some(Phase::Confirmed), "seed {seed}: {o:?}");
+        assert_eq!(o.running, b"good v2", "seed {seed}: {o:?}");
     }
 }

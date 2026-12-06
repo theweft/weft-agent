@@ -227,6 +227,19 @@ fn the_executor_refuses_anything_but_valid_typed_requests() {
         frame(&mut UnixStream::connect(&socket).unwrap(), &request),
         "not a safe path",
     );
+    // An activation policy that is not bytes.
+    refused(
+        frame(
+            &mut UnixStream::connect(&socket).unwrap(),
+            &Value::Array(vec![
+                Value::Int(1),
+                Value::text("os"),
+                Value::Bytes(vec![0; 32]),
+                Value::Int(5),
+            ]),
+        ),
+        "activation must be bytes or null",
+    );
     // Unknown request types.
     refused(
         frame(

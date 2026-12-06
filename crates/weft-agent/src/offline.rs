@@ -21,6 +21,7 @@ use weft_decider::{
     Decider, DeciderError, Executor, FileStore, Outcome, StateStore, StdFs, write_atomic,
 };
 use weft_sync::{Limits, Sync};
+use weft_verifier::cbor::{self, Limits as CborLimits};
 use weft_verifier::{DeviceFacts, Instruction, TrustAnchor};
 
 use crate::hex;
@@ -108,13 +109,14 @@ impl<E: Executor> OfflineAgent<E> {
         };
         facts.installed = executed.installed;
         facts.applied_config = executed.applied;
-        let decider = Decider::new(
+        let mut decider = Decider::new(
             anchors,
             facts,
             FileStore::new(paths.state_dir.join("verifier-state")),
             executor,
         )
         .map_err(AgentError::Decider)?;
+        decider.set_failed(executed.failed);
         Ok(OfflineAgent {
             name: name.to_string(),
             sync,
@@ -158,11 +160,16 @@ impl<E: Executor> OfflineAgent<E> {
                 .map_err(|e| AgentError::Io(format!("removing a document: {e}")))?;
         }
         self.sync.promote(&outcome.shareable);
-        if !outcome.executed.is_empty() {
+        let newly_failed = outcome
+            .failed
+            .iter()
+            .any(|(i, e)| e.permanent && matches!(i, Instruction::Install { .. }));
+        if !outcome.executed.is_empty() || newly_failed {
             let facts = self.decider.facts();
             let executed = Executed {
                 installed: facts.installed.clone(),
                 applied: facts.applied_config.clone(),
+                failed: self.decider.failed().clone(),
             };
             self.executed_store
                 .save(&executed.encode())
@@ -185,7 +192,21 @@ impl<E: Executor> OfflineAgent<E> {
             Instruction::Install {
                 component,
                 artifact,
-            } => json!({"install": component, "artifact": hex(artifact)}),
+                deployments,
+                activation,
+            } => {
+                let mut j = serde_json::Map::new();
+                j.insert("install".into(), json!(component));
+                j.insert("artifact".into(), json!(hex(artifact)));
+                j.insert("deployments".into(), json!(hexes(deployments)));
+                if let Some(policy) = activation
+                    .as_deref()
+                    .and_then(|p| cbor::decode(p, &CborLimits::DEFAULT).ok())
+                {
+                    j.insert("activation".into(), crate::json::to_json(&policy));
+                }
+                Json::Object(j)
+            }
             Instruction::ApplyConfig {
                 component, hash, ..
             } => json!({"apply_config": component, "hash": hex(hash)}),
@@ -196,7 +217,9 @@ impl<E: Executor> OfflineAgent<E> {
             "installed": facts.installed.iter().map(|(k, v)| (k.clone(), Json::String(hex(v)))).collect::<serde_json::Map<_, _>>(),
             "applied_config": facts.applied_config.iter().map(|(k, v)| (k.clone(), Json::String(hex(v)))).collect::<serde_json::Map<_, _>>(),
             "executed": outcome.executed.iter().map(instruction).collect::<Vec<_>>(),
-            "failed": outcome.failed.iter().map(|(i, e)| json!({"action": instruction(i), "error": e.0})).collect::<Vec<_>>(),
+            "failed": outcome.failed.iter().map(|(i, e)| json!({"action": instruction(i), "error": e.message, "permanent": e.permanent})).collect::<Vec<_>>(),
+            // Installs that failed for good before: held until a newer deployment arrives.
+            "held": outcome.held.iter().map(instruction).collect::<Vec<_>>(),
             "conflicts": d.conflicts.iter().map(|c| json!({
                 "id": hex(&c.id),
                 "kind": format!("{:?}", c.kind),

@@ -295,6 +295,7 @@ impl Executor for DiskExecutor {
             Instruction::Install {
                 component,
                 artifact,
+                ..
             } => {
                 disk.installed.insert(component.clone(), *artifact);
             }
@@ -304,7 +305,7 @@ impl Executor for DiskExecutor {
                 config,
             } => {
                 if sha256(config) != *hash {
-                    return Err(ExecError("config hash mismatch".into()));
+                    return Err(ExecError::retry("config hash mismatch"));
                 }
                 disk.applied.insert(component.clone(), *hash);
                 disk.configs.insert(component.clone(), config.clone());

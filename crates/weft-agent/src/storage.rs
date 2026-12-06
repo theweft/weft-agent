@@ -130,6 +130,8 @@ pub struct Executed {
     pub installed: BTreeMap<String, [u8; 32]>,
     /// Applied configuration hashes.
     pub applied: BTreeMap<String, [u8; 32]>,
+    /// Deployment documents whose install failed for good (weft-design docs/24 §3.8).
+    pub failed: BTreeSet<[u8; 32]>,
 }
 
 fn digest_map(map: &BTreeMap<String, [u8; 32]>) -> Value {
@@ -156,21 +158,42 @@ fn parse_digest_map(value: &Value) -> Option<BTreeMap<String, [u8; 32]>> {
 }
 
 impl Executed {
-    /// Deterministic CBOR: `{"applied": {...}, "installed": {...}}`.
+    /// Deterministic CBOR: `{"failed": [...], "applied": {...}, "installed": {...}}`.
     pub fn encode(&self) -> Vec<u8> {
         cbor::encode(&Value::map([
             ("installed", digest_map(&self.installed)),
             ("applied", digest_map(&self.applied)),
+            (
+                "failed",
+                Value::Array(
+                    self.failed
+                        .iter()
+                        .map(|d| Value::Bytes(d.to_vec()))
+                        .collect(),
+                ),
+            ),
         ]))
         .unwrap_or_default()
     }
 
-    /// Decodes [`Executed::encode`]'s output; `None` if damaged.
+    /// Decodes [`Executed::encode`]'s output; `None` if damaged. Records saved before failed
+    /// installs were kept have none.
+    ///
+    /// @relation(AGT-026, scope=function)
     pub fn decode(bytes: &[u8]) -> Option<Executed> {
         let value = cbor::decode(bytes, &Limits::DEFAULT).ok()?;
+        let failed = match value.get("failed") {
+            None => BTreeSet::new(),
+            Some(list) => list
+                .as_array()?
+                .iter()
+                .map(|d| <[u8; 32]>::try_from(d.as_bytes()?).ok())
+                .collect::<Option<_>>()?,
+        };
         Some(Executed {
             installed: parse_digest_map(value.get("installed")?)?,
             applied: parse_digest_map(value.get("applied")?)?,
+            failed,
         })
     }
 }

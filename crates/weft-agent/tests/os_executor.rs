@@ -138,6 +138,8 @@ fn install(component: &str, image: &[u8]) -> Instruction {
     Instruction::Install {
         component: component.into(),
         artifact: sha256(image),
+        deployments: vec![[7; 32]],
+        activation: None,
     }
 }
 
@@ -152,7 +154,7 @@ fn an_os_install_is_staged_activated_and_confirmed_after_the_reboot() {
 
     let mut exec = executor(&dir);
     let error = exec.execute(&install("os", image)).unwrap_err();
-    assert!(error.0.contains("activating"), "{error:?}");
+    assert!(error.message.contains("activating"), "{error:?}");
     assert!(dir.join("rebooted").exists());
     assert_eq!(env_var(&dir, "weft_slot").as_deref(), Some("b"));
     assert!(
@@ -227,7 +229,7 @@ fn other_components_use_the_hooks_and_missing_artifacts_are_reported() {
     let error = exec
         .execute(&install("os", b"not on the stick"))
         .unwrap_err();
-    assert!(error.0.contains("not found"), "{error:?}");
+    assert!(error.message.contains("not found"), "{error:?}");
     assert!(exec.os.as_ref().unwrap().updater.record("os").is_none());
 }
 
@@ -249,4 +251,89 @@ fn the_health_command_is_bounded_without_a_timeout_binary() {
     host.timeout = Duration::from_secs(5);
     let error = weft_executor::os_update::Host::health_check(&mut host).unwrap_err();
     assert!(error.contains("failed"), "{error}");
+}
+
+/// A UTC window that does not contain the current minute (it starts in 10 minutes).
+fn window_later() -> Vec<u8> {
+    let minute = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 86_400
+        / 60;
+    let from = i64::try_from((minute + 10) % 1440).unwrap();
+    let to = i64::try_from((minute + 20) % 1440).unwrap();
+    weft_verifier::cbor::encode(&weft_verifier::cbor::Value::Array(vec![
+        weft_verifier::cbor::Value::map([
+            ("gate", weft_verifier::cbor::Value::text("window")),
+            ("from", weft_verifier::cbor::Value::Int(from)),
+            ("to", weft_verifier::cbor::Value::Int(to)),
+        ]),
+    ]))
+    .unwrap()
+}
+
+/// Behind a closed gate the image is written but the slot is not armed and nothing reboots; the
+/// error says why and is worth retrying. Once the gate opens, the same install activates.
+/// @relation(AGT-025, scope=function)
+#[test]
+fn a_closed_activation_gate_leaves_the_written_slot_unarmed() {
+    let _serial = serial();
+    let dir = device("gated");
+    let image = b"rootfs v2 gated";
+    std::fs::write(dir.join("usb/artifacts/update.swu"), image).unwrap();
+    let mut exec = executor(&dir);
+    let mut gated = install("os", image);
+    if let Instruction::Install { activation, .. } = &mut gated {
+        *activation = Some(window_later());
+    }
+    let error = exec.execute(&gated).unwrap_err();
+    assert!(
+        error.message.contains("waiting for activation"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("outside the window"), "{error:?}");
+    assert!(!error.permanent);
+    assert!(dir.join("swupdate.args").exists(), "the image is written");
+    assert!(!dir.join("rebooted").exists());
+    assert_ne!(env_var(&dir, "ustate").as_deref(), Some("1"), "not armed");
+    // Still closed on the next round, then open (a policy without gates).
+    assert!(exec.execute(&gated).is_err());
+    assert!(!dir.join("rebooted").exists());
+    let error = exec.execute(&install("os", image)).unwrap_err();
+    assert!(error.message.contains("activating"), "{error:?}");
+    assert!(dir.join("rebooted").exists());
+}
+
+/// An install `SWUpdate` refuses has failed for good: the decider will not try it again.
+/// @relation(AGT-026, scope=function)
+#[test]
+fn a_failed_os_install_is_permanent() {
+    let _serial = serial();
+    let dir = device("refused");
+    script(&dir.join("bin"), "swupdate", "exit 1\n");
+    let image = b"rootfs v2 refused";
+    std::fs::write(dir.join("usb/artifacts/update.swu"), image).unwrap();
+    let mut exec = executor(&dir);
+    let error = exec.execute(&install("os", image)).unwrap_err();
+    assert!(error.permanent, "{error:?}");
+    let again = exec.execute(&install("os", image)).unwrap_err();
+    assert!(again.permanent, "{again:?}");
+}
+
+/// logind's `ListInhibitors` reply as `busctl --json=short` prints it: only block-mode locks on
+/// shutdown count.
+/// @relation(AGT-025, scope=function)
+#[test]
+fn shutdown_blockers_are_read_from_logind() {
+    let reply = br#"{"type":"a(ssssuu)","data":[[["shutdown:sleep","pump","batch run 17","block",0,812],["sleep","NetworkManager","suspend","delay",0,600],["shutdown","logger","flush","delay",0,700],["idle","gdm","session","block",0,900]]]}"#;
+    assert_eq!(
+        weft_agent::os::blocking_shutdown(reply).unwrap(),
+        vec!["pump (batch run 17)".to_owned()]
+    );
+    assert_eq!(
+        weft_agent::os::blocking_shutdown(br#"{"type":"a(ssssuu)","data":[[]]}"#).unwrap(),
+        Vec::<String>::new()
+    );
+    assert!(weft_agent::os::blocking_shutdown(b"nonsense").is_err());
 }

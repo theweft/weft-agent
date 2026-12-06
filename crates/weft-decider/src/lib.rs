@@ -7,8 +7,11 @@
 //! 2. **Persists the new verifier state before acting** (docs/11), so a crash can never act
 //!    on a decision whose anti-rollback state was lost.
 //! 3. Hands each instruction to the [`Executor`] and records what is now installed and applied.
+//!    An install that failed for good is not handed over again until a newer deployment
+//!    document chooses it (weft-design docs/24 §3.8).
 //! 4. Reports which documents are intrinsically invalid, so sync can quarantine them.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 pub mod file_store;
@@ -58,7 +61,38 @@ pub trait Executor {
 
 /// An execution failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecError(pub String);
+pub struct ExecError {
+    /// What went wrong.
+    pub message: String,
+    /// The instruction failed for good on this device (an install that failed or was rolled
+    /// back): the decider does not try it again until a newer deployment arrives. Otherwise
+    /// the next round tries again (an artifact still missing, a closed activation gate).
+    pub permanent: bool,
+}
+
+impl ExecError {
+    /// A failure the next round may get past.
+    pub fn retry(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: false,
+        }
+    }
+
+    /// A failure that repeating the same instruction cannot fix.
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: true,
+        }
+    }
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// Decider failures. On any of these, nothing was executed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +141,9 @@ pub struct Outcome {
     pub executed: Vec<Instruction>,
     /// Instructions that failed, with the reason.
     pub failed: Vec<(Instruction, ExecError)>,
+    /// Installs not handed to the executor because they failed for good before, with the same
+    /// deployment documents.
+    pub held: Vec<Instruction>,
 }
 
 /// Rejections that depend only on the document itself, not on this node's state. Others
@@ -141,6 +178,15 @@ pub struct Decider<S, E> {
     state: VerifierState,
     store: S,
     executor: E,
+    failed: BTreeSet<Digest>,
+}
+
+/// Whether an install comes only from deployment documents whose install failed for good.
+///
+/// @relation(AGT-026, scope=function)
+fn held(instruction: &Instruction, failed: &BTreeSet<Digest>) -> bool {
+    matches!(instruction, Instruction::Install { deployments, .. }
+        if !deployments.is_empty() && deployments.iter().all(|d| failed.contains(d)))
 }
 
 impl<S: StateStore, E: Executor> Decider<S, E> {
@@ -167,6 +213,7 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
             state,
             store,
             executor,
+            failed: BTreeSet::new(),
         })
     }
 
@@ -177,7 +224,7 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
     /// [`DeciderError::Store`] if the new state could not be saved; then nothing is executed
     /// and the in-memory state is unchanged.
     ///
-    /// @relation(AGT-004, scope=function)
+    /// @relation(AGT-004, AGT-026, scope=function)
     pub fn decide(&mut self, documents: &[&[u8]]) -> Result<Outcome, DeciderError> {
         let (next, decisions) = step(
             &self.state,
@@ -194,13 +241,19 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
 
         let mut executed = Vec::new();
         let mut failed = Vec::new();
+        let mut held_back = Vec::new();
         for instruction in &decisions.actions {
+            if held(instruction, &self.failed) {
+                held_back.push(instruction.clone());
+                continue;
+            }
             match self.executor.execute(instruction) {
                 Ok(()) => {
                     match instruction {
                         Instruction::Install {
                             component,
                             artifact,
+                            ..
                         } => {
                             self.facts.installed.insert(component.clone(), *artifact);
                         }
@@ -212,7 +265,14 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
                     }
                     executed.push(instruction.clone());
                 }
-                Err(e) => failed.push((instruction.clone(), e)),
+                Err(e) => {
+                    if let (true, Instruction::Install { deployments, .. }) =
+                        (e.permanent, instruction)
+                    {
+                        self.failed.extend(deployments.iter().copied());
+                    }
+                    failed.push((instruction.clone(), e));
+                }
             }
         }
         let quarantine = decisions
@@ -241,6 +301,7 @@ impl<S: StateStore, E: Executor> Decider<S, E> {
             shareable,
             executed,
             failed,
+            held: held_back,
         })
     }
 }
@@ -264,5 +325,16 @@ impl<S, E> Decider<S, E> {
     /// The executor.
     pub fn executor(&self) -> &E {
         &self.executor
+    }
+
+    /// Deployment documents whose install failed for good on this device. The caller persists
+    /// them with what is installed, and restores them with [`set_failed`](Self::set_failed).
+    pub fn failed(&self) -> &BTreeSet<Digest> {
+        &self.failed
+    }
+
+    /// Restores the deployment documents whose install failed for good.
+    pub fn set_failed(&mut self, failed: BTreeSet<Digest>) {
+        self.failed = failed;
     }
 }

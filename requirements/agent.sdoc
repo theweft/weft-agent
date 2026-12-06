@@ -385,4 +385,30 @@ The decider and its instruction protocol stay unchanged; OS updates and their re
 <<<
 SATISFIES: SYS-003, SYS-050
 
+[REQUIREMENT]
+UID: AGT-025
+STATUS: Active
+VERIFICATION: Test
+TITLE: Activation gates
+STATEMENT: >>>
+The executor shall arm and reboot into a written OS image only when the deployment's signed activation policy allows it: no policy, or any one of its alternatives open (a daily UTC time window, no logind inhibitor lock blocking shutdown). A gate it does not know or with invalid fields shall never open. While the gate is closed the slot shall stay unarmed, also across power cuts and reboots, and the instruction shall be reported as waiting and tried again in the next round. Install hooks receive the policy to honour.
+<<<
+RATIONALE: >>>
+When an update takes effect is the deployer's signed decision (weft-design docs/08, docs/24 §3.5); evaluating it needs the device's clock and locks, so the executor does it.
+<<<
+SATISFIES: SYS-051
+
+[REQUIREMENT]
+UID: AGT-026
+STATUS: Active
+VERIFICATION: Test
+TITLE: Failed installs are not retried
+STATEMENT: >>>
+When the executor reports that an install failed for good (the image could not be installed, or the update was rolled back), the decider shall not hand that install to the executor again while it comes only from the same deployment documents, also after a restart; a newer deployment document, even of the same artifact, shall be tried. Failures the next round may get past (a closed gate, a missing artifact) shall be tried again.
+<<<
+RATIONALE: >>>
+Retrying a rolled-back image would reboot the device into it again and again; a new document is the operator's explicit retry (weft-design docs/24 §3.8). Kept in the decider, not the verifier: holding back an authorized install cannot let anything unauthorized in.
+<<<
+SATISFIES: SYS-050
+
 [[/SECTION]]
