@@ -8,7 +8,10 @@
 #   1. the device applies the configuration and installs the artifact it got from the gateway;
 #   2. with the device's link down, the gateway gets stick 2 (fleet v2 and a forged document);
 #      once the link is back the device catches up (anti-entropy), and the forged document,
-#      which the gateway's decider rejected, never reaches it.
+#      which the gateway's decider rejected, never reaches it;
+#   3. every link is mutual TLS with certificates from the tenant's CA (T5): a third machine
+#      with a certificate from another CA gets nothing; the gateway collects the device's
+#      reported state.
 #
 #   nix build .#checks.x86_64-linux.sync-vm --override-input weft-verifier 'git+file:../weft-verifier?shallow=1' -L
 {
@@ -31,6 +34,33 @@ let
         mkfs.vfat -n ${label} $out
         for f in ${fixtures}/${name}/*; do mcopy -i $out "$f" ::/; done
       '';
+  # The tenant's CA and one certificate per node (named after its host), plus an outsider's.
+  pki =
+    pkgs.runCommand "weft-sync-pki"
+      {
+        nativeBuildInputs = [ pkgs.openssl ];
+      }
+      ''
+        mkdir -p $out
+        cd $out
+        ca() {
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/CN=$1" -keyout $1-ca.key -out $1-ca.crt
+        }
+        node() {
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$2" \
+            -keyout $2.key -out $2.csr
+          printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' $2 > $2.ext
+          openssl x509 -req -in $2.csr -CA $1-ca.crt -CAkey $1-ca.key -CAcreateserial \
+            -days 3650 -extfile $2.ext -out $2.crt
+        }
+        ca acme
+        ca outsider
+        node acme gateway
+        node acme device
+        node outsider intruder
+      '';
+
   installHook = pkgs.writeShellScript "weft-install" ''
     echo "$WEFT_COMPONENT $WEFT_ARTIFACT" >> /var/log/weft-installs.log
     sync /var/log/weft-installs.log
@@ -41,6 +71,7 @@ let
     {
       name,
       sync,
+      ca ? "acme",
       sticks ? [ ],
     }:
     { ... }:
@@ -74,9 +105,19 @@ let
       '';
       environment.etc."weft/sync.env".text = ''
         WEFT_TENANT=acme
-        WEFT_SYNC_ARGS=--name ${name} --interval 1 ${sync}
+        WEFT_SYNC_ARGS=--name ${name} --interval 1 --tls-ca /etc/weft/tls/ca.crt --tls-cert /etc/weft/tls/node.crt --tls-key /etc/weft/tls/node.key ${sync}
       '';
-      environment.systemPackages = [ pkgs.jq ];
+      environment.etc."weft/tls/ca.crt".source = "${pki}/${ca}-ca.crt";
+      environment.etc."weft/tls/node.crt".source = "${pki}/${name}.crt";
+      environment.etc."weft/tls/node.key" = {
+        source = "${pki}/${name}.key";
+        mode = "0400";
+        user = "weft";
+      };
+      environment.systemPackages = [
+        pkgs.jq
+        pkgs.netcat
+      ];
     };
 in
 pkgs.testers.runNixOSTest {
@@ -84,7 +125,7 @@ pkgs.testers.runNixOSTest {
 
   nodes.gateway = node {
     name = "gateway";
-    sync = "--listen tcp/0.0.0.0:7447";
+    sync = "--listen tls/0.0.0.0:7447 --collect-reports /var/lib/weft-reports";
     sticks = [
       {
         dir = "stick1";
@@ -98,7 +139,13 @@ pkgs.testers.runNixOSTest {
   };
   nodes.device = node {
     name = "device";
-    sync = "--connect tcp/gateway:7447";
+    sync = "--connect tls/gateway:7447";
+  };
+  # The same tenant and anchor, but its certificate comes from another CA.
+  nodes.intruder = node {
+    name = "intruder";
+    ca = "outsider";
+    sync = "--connect tls/gateway:7447";
   };
 
   testScript = ''
@@ -126,7 +173,7 @@ pkgs.testers.runNixOSTest {
                 m.log(f"{m.name}$ {cmd}\n{m.execute(cmd)[1]}")
 
     start_all()
-    for m in [gateway, device]:
+    for m in [gateway, device, intruder]:
         m.wait_for_unit("weft-sync.service")
         m.wait_for_unit("weft-decider.service")
 
@@ -142,6 +189,21 @@ pkgs.testers.runNixOSTest {
             assert report["failed"] == [] and report["conflicts"] == [], report
             # Delivered documents leave the network inbox once the decider stored them.
             device.wait_until_succeeds("test -z \"$(ls /var/lib/weft/net-inbox)\"", timeout=30)
+
+        with subtest("mutual TLS: a node with a foreign certificate gets nothing"):
+            # The network path is open (plain TCP to the port works), so what keeps the
+            # intruder out is the TLS handshake.
+            intruder.succeed("nc -z -w 3 gateway 7447")
+            intruder.succeed("test ! -e /etc/weft/config/app.json")
+            assert intruder.succeed("ls /var/lib/weft/documents").split() == [], "intruder got documents"
+
+        with subtest("the gateway collects the device's reported state"):
+            gateway.wait_until_succeeds(
+                f"jq -e '.node == \"device\" and .installed.app == \"{ARTIFACT}\"' /var/lib/weft-reports/device.json",
+                timeout=60,
+            )
+            gateway.fail("test -e /var/lib/weft-reports/intruder.json")
+            gateway.fail("test -e /var/lib/weft-reports/gateway.json")
 
         with subtest("the sync process is sandboxed"):
             pid = device.succeed("systemctl show -p MainPID --value weft-sync").strip()
@@ -166,6 +228,13 @@ pkgs.testers.runNixOSTest {
             assert forged not in report["quarantined"], report
             # Installed once, over the network, never again.
             assert device.succeed("cat /var/log/weft-installs.log").split() == ["app", ARTIFACT]
+            # The collected report follows the device's state: the new configuration's hash.
+            applied = json.loads(device.succeed("cat /var/lib/weft/outbox/report.json"))["applied_config"]["app"]
+            gateway.wait_until_succeeds(
+                f"jq -e '.applied_config.app == \"{applied}\"' /var/lib/weft-reports/device.json",
+                timeout=60,
+            )
+            assert intruder.succeed("ls /var/lib/weft/documents").split() == [], "intruder got documents"
     except Exception:
         diagnose()
         raise

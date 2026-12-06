@@ -342,6 +342,13 @@ impl Executor for AgentExecutor {
                     let policy = Policy::parse(activation.as_deref());
                     return apps.podman.remove(component, &policy, &SystemGates);
                 }
+                Instruction::ApplyConfig { component, .. }
+                    if apps.podman.app(component).is_some() =>
+                {
+                    // The hooks write <config-dir>/<component>.json; the app gets a copy.
+                    self.hooks.execute(instruction)?;
+                    return apps.podman.config_changed(component);
+                }
                 _ => {}
             }
         }

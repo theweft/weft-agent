@@ -34,6 +34,12 @@
 //! previous unit comes back (or, for a first install, the app is stopped and its unit removed),
 //! and the install fails for good, so the decider holds it until a newer deployment.
 //!
+//! **Configuration:** the app's weft configuration (`<weft config dir>/<component>.json`, written
+//! by the executor for `ApplyConfig`) is copied to `<config root>/<name>/config.json`, and that
+//! directory is mounted read-only at `/config`. A directory, not the file: replacing the file
+//! atomically stays visible. It is copied on install and whenever the configuration changes;
+//! a running app is then restarted to read it.
+//!
 //! **Remove** (an absent deployment): stop, delete the unit and the app's images.
 
 use std::path::{Path, PathBuf};
@@ -64,13 +70,18 @@ pub struct PodmanConfig {
     pub start_timeout: Duration,
     /// How long it must then stay active to count as healthy.
     pub healthy_after: Duration,
+    /// The executor's configuration directory (`<dir>/<component>.json`).
+    pub weft_config: PathBuf,
+    /// Where each app's mounted configuration directory lives (`<dir>/<name>/`).
+    pub config_root: PathBuf,
 }
 
 /// Why a set of grants cannot be honoured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantError(pub String);
 
-/// The Quadlet unit for app `name` running `image`, with `grants` applied.
+/// The Quadlet unit for app `name` running `image`, with `grants` applied and `config` (a
+/// directory) mounted read-only at `/config`.
 ///
 /// # Errors
 ///
@@ -78,7 +89,17 @@ pub struct GrantError(pub String);
 /// malformed value. Fail closed: no unit.
 ///
 /// @relation(AGT-029, scope=function)
-pub fn unit_file(name: &str, image: &str, grants: &[String]) -> Result<String, GrantError> {
+pub fn unit_file(
+    name: &str,
+    image: &str,
+    grants: &[String],
+    config: &Path,
+) -> Result<String, GrantError> {
+    let config = config.to_string_lossy();
+    // The path comes from local configuration, but must not break the unit file either.
+    if config.contains(['\n', '\r', ':', ' ']) {
+        return Err(GrantError(format!("configuration path `{config}`")));
+    }
     let tier = grants
         .iter()
         .filter_map(|g| g.strip_prefix("tier:"))
@@ -149,7 +170,8 @@ pub fn unit_file(name: &str, image: &str, grants: &[String]) -> Result<String, G
          ReadOnly=true\n\
          NoNewPrivileges=true\n\
          DropCapability=all\n\
-         Network={network}\n"
+         Network={network}\n\
+         Volume={config}:/config:ro\n"
     );
     for line in extra {
         unit.push_str(&line);
@@ -235,6 +257,54 @@ impl Podman {
                 "`{component}` is not a valid app name (lowercase letters, digits, - and _)"
             ))),
         }
+    }
+
+    fn config_dir(&self, name: &str) -> PathBuf {
+        self.config_root().join(name)
+    }
+
+    fn config_root(&self) -> &Path {
+        &self.config.config_root
+    }
+
+    /// Copies the app's weft configuration into its mounted directory (an empty object when it
+    /// has none yet). Returns whether the mounted copy changed.
+    fn sync_config(&self, component: &str, name: &str) -> Result<bool, String> {
+        let source = self.config.weft_config.join(format!("{component}.json"));
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"{}\n".to_vec(),
+            Err(e) => return Err(format!("{}: {e}", source.display())),
+        };
+        let dir = self.config_dir(name);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let target = dir.join("config.json");
+        if std::fs::read(&target).ok().as_deref() == Some(bytes.as_slice()) {
+            return Ok(false);
+        }
+        write_atomic(&StdFs, &target, &bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+        Ok(true)
+    }
+
+    /// The configuration of app `component` changed (the executor wrote it): update the mounted
+    /// copy and restart the app if it runs, so it reads the new one.
+    ///
+    /// # Errors
+    ///
+    /// Retry when the copy or the restart fails; permanent for an invalid name.
+    ///
+    /// @relation(AGT-034, scope=function)
+    pub fn config_changed(&mut self, component: &str) -> Result<(), ExecError> {
+        let name = self.name(component)?;
+        let changed = self
+            .sync_config(component, &name)
+            .map_err(|e| ExecError::retry(format!("app {name}: {e}")))?;
+        let service = format!("weft-{name}.service");
+        if changed && self.unit_path(&name).exists() && self.state(&service) == "active" {
+            self.systemctl(&["restart", &service])
+                .map_err(|e| ExecError::retry(format!("app {name}: {e}")))?;
+        }
+        Ok(())
     }
 
     fn unit_path(&self, name: &str) -> PathBuf {
@@ -349,10 +419,10 @@ impl Podman {
     ) -> Result<(), ExecError> {
         let name = self.name(component)?;
         // Grants first: nothing is loaded or started for an app that may not run.
-        unit_file(&name, "-", grants)
+        unit_file(&name, "-", grants, &self.config_dir(&name))
             .map_err(|e| ExecError::permanent(format!("app {name}: {}", e.0)))?;
         let tag = self.load(&name, artifact)?;
-        let unit = unit_file(&name, &tag, grants)
+        let unit = unit_file(&name, &tag, grants, &self.config_dir(&name))
             .map_err(|e| ExecError::permanent(format!("app {name}: {}", e.0)))?;
         let service = format!("weft-{name}.service");
         let path = self.unit_path(&name);
@@ -366,6 +436,8 @@ impl Podman {
                 hex(artifact)
             ))
         })?;
+        self.sync_config(component, &name)
+            .map_err(|e| ExecError::retry(format!("app {name}: {e}")))?;
         self.set_unit(&name, Some(&unit))
             .map_err(|e| ExecError::retry(format!("app {name}: {e}")))?;
         let started = self.systemctl(&["restart", &service]);

@@ -83,7 +83,8 @@ Two more VM tests:
   executor cannot enforce refused, removal.
 - [tests/vm/sync.nix](tests/vm/sync.nix): two machines; the device has no stick and converges
   from the gateway over Zenoh, catches up after a network partition, and never receives the
-  document the gateway's decider rejected.
+  document the gateway's decider rejected; every link is mutual TLS, a third machine with a
+  certificate from another CA gets nothing, and the gateway collects the device's reports.
 
 Run them with `just vm` (Linux with KVM; `just vm sync-vm` for one); CI runs them as a separate
 job.
@@ -94,7 +95,10 @@ job.
 weft-agent sync --name pump-17 --tenant acme --connect tcp/gateway:7447   # user weft, network
 ```
 
-It runs the sync protocol over Zenoh and nothing else: received documents go to
+With `--tls-ca/--tls-cert/--tls-key` every link is mutual TLS with certificates from the
+tenant's CA (and only `tls/` endpoints are accepted); `--collect-reports DIR` makes a node (a
+gateway) store every other node's reported state. It runs the sync protocol over Zenoh and
+nothing else: received documents go to
 `/var/lib/weft/net-inbox`, which the decider scans (`--inbox /var/lib/weft/net-inbox`); it shares
 only documents the decider's report lists as `shareable`
 ([dist/systemd/weft-sync.service](dist/systemd/weft-sync.service)). It is built with the default

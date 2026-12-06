@@ -17,6 +17,8 @@ tokio = { workspace = true, features = ["sync"] }
 zenoh = { workspace = true }
 
 [dev-dependencies]
+# Certificates for the mutual TLS test.
+rcgen = { version = "=0.14.10" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]

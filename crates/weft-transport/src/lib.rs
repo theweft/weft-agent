@@ -78,6 +78,54 @@ impl Key {
     }
 }
 
+/// A subscription pattern: a [`Key`] in which whole segments may be `*`, matching exactly one
+/// segment (T1's single-level wildcard: MQTT `+`, Zenoh `*`, NATS `*`). No multi-level
+/// wildcard: prefixes are subscribed as keys.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyPattern(String);
+
+impl KeyPattern {
+    /// Parses a pattern: the rules of [`Key`], except that a segment may be exactly `*`.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError`] as for keys.
+    ///
+    /// @relation(AGT-009, scope=function)
+    pub fn new(pattern: &str) -> Result<KeyPattern, KeyError> {
+        // Each `*` becomes a valid placeholder segment, so the key rules apply unchanged.
+        let probe: Vec<&str> = pattern
+            .split('/')
+            .map(|s| if s == "*" { "x" } else { s })
+            .collect();
+        Key::new(&probe.join("/"))?;
+        Ok(KeyPattern(pattern.to_string()))
+    }
+
+    /// The pattern as text (a valid Zenoh key expression).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `key` matches: same number of segments, each equal or `*`.
+    pub fn matches(&self, key: &Key) -> bool {
+        let (mut p, mut k) = (self.0.split('/'), key.as_str().split('/'));
+        loop {
+            match (p.next(), k.next()) {
+                (None, None) => return true,
+                (Some(ps), Some(ks)) if ps == "*" || ps == ks => {}
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl fmt::Display for KeyPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

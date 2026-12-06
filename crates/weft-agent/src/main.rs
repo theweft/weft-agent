@@ -130,6 +130,19 @@ struct SyncArgs {
     /// Find peers by multicast on the local network as well.
     #[arg(long)]
     multicast_scouting: bool,
+    /// The tenant's (or site's) CA certificate, PEM. With --tls-cert and --tls-key: mutual TLS
+    /// on every link, and only tls/ endpoints.
+    #[arg(long, requires_all = ["tls_cert", "tls_key"])]
+    tls_ca: Option<PathBuf>,
+    /// This node's certificate, PEM, issued by --tls-ca for the name others connect to.
+    #[arg(long, requires = "tls_ca")]
+    tls_cert: Option<PathBuf>,
+    /// This node's private key, PEM.
+    #[arg(long, requires = "tls_ca")]
+    tls_key: Option<PathBuf>,
+    /// Store other nodes' reported state here, one <node>.json each (a gateway, site services).
+    #[arg(long)]
+    collect_reports: Option<PathBuf>,
     /// Seconds between summaries (anti-entropy) and re-reading the decider's verdicts.
     #[arg(long, default_value_t = 5)]
     interval: u64,
@@ -162,20 +175,31 @@ fn sync(args: &SyncArgs) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| args.state_dir.join("outbox/report.json")),
         inbox: args.net_inbox.clone(),
+        reports: args.collect_reports.clone(),
     };
     let keys = SyncProcess::<ZenohTransport>::keys(&config).map_err(|e| e.to_string())?;
+    let patterns =
+        SyncProcess::<ZenohTransport>::patterns(&config, &paths).map_err(|e| e.to_string())?;
     let zenoh = ZenohConfig {
         mode,
         listen: args.listen.clone(),
         connect: args.connect.clone(),
         multicast_scouting: args.multicast_scouting,
+        tls: match (&args.tls_ca, &args.tls_cert, &args.tls_key) {
+            (Some(ca), Some(certificate), Some(key)) => Some(weft_zenoh::Tls {
+                ca: ca.clone(),
+                certificate: certificate.clone(),
+                key: key.clone(),
+            }),
+            _ => None,
+        },
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
     runtime.block_on(async {
-        let transport = ZenohTransport::open(&zenoh, &keys)
+        let transport = ZenohTransport::open(&zenoh, &keys, &patterns)
             .await
             .map_err(|e| e.to_string())?;
         println!(
@@ -440,6 +464,8 @@ impl ExecutorArgs {
                             prefix: prefix.clone(),
                             start_timeout: Duration::from_secs(a.app_start_timeout),
                             healthy_after: Duration::from_secs(a.app_healthy_after),
+                            weft_config: self.config_dir.clone(),
+                            config_root: a.app_state_dir.join("config"),
                         },
                         ArtifactStore::new(HostFs, dir, self.os.artifact_max),
                     ),

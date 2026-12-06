@@ -5,8 +5,10 @@
 # units, real Podman, image archives Nix builds and deployments signed for them at build time
 # with weft-cli. One stick per step:
 #
-#   1. version 1, no grants: runs sandboxed (read-only root, no capabilities, no network);
-#   2. version 2 with tier:1 and vol:data: writes into the shared volume; survives a reboot;
+#   1. version 1, no grants: runs sandboxed (read-only root, no capabilities, no network), its
+#      signed configuration mounted read-only at /config;
+#   2. version 2 with tier:1 and vol:data: writes into the shared volume; survives a reboot; a
+#      new configuration reaches the running app (restarted to read it);
 #   3. version 3 crashes: rolled back to version 2, failed for good, held;
 #   4. version 4 with a grant this executor does not implement (hw:): refused, nothing starts;
 #   5. absent: the app, its unit and its images are gone.
@@ -50,9 +52,17 @@ let
           weft deploy --tenant acme --key $out/root.key --priority fleet --component app/pump \
             --issued-at 1 --out $out/$stick/deploy.cose "$@"
         }
+        configure() {
+          stick=$1; version=$2; values=$3
+          echo "$values" > values.json
+          weft config --tenant acme --key $out/root.key --priority fleet --component app/pump \
+            --issued-at 1 --version $version --values values.json --out $out/$stick/config.cose
+        }
         deploy stick1 --version 1 --artifact @${v1}
+        configure stick1 1 '{"greeting": "hello"}'
         cp ${v1} $out/stick1/artifacts/
         deploy stick2 --version 2 --artifact @${v2} --grant tier:1 --grant vol:data
+        configure stick2 2 '{"greeting": "hi"}'
         cp ${v2} $out/stick2/artifacts/
         deploy stick3 --version 3 --artifact @${crashing}
         cp ${crashing} $out/stick3/artifacts/
@@ -191,12 +201,18 @@ pkgs.testers.runNixOSTest {
             caps = device.succeed("podman exec weft-pump grep CapEff /proc/self/status")
             assert caps.split()[1] == "0000000000000000", caps
             device.fail("podman exec weft-pump sh -c 'ip link | grep -v lo: | grep -q state'")
+            cfg = json.loads(device.succeed("podman exec weft-pump cat /config/config.json"))
+            assert cfg == {"greeting": "hello"}, cfg
+            device.fail("podman exec weft-pump touch /config/x")
 
         with subtest("version 2: grants open a shared volume, and the app survives a reboot"):
             insert_stick(2)
             wait_installed(V2)
             mount = device.succeed("podman volume inspect weft-vol-data --format '{{.Mountpoint}}'").strip()
             device.wait_until_succeeds(f"grep -qx v2 {mount}/hello", timeout=30)
+            device.wait_until_succeeds(
+                "podman exec weft-pump cat /config/config.json | jq -e '.greeting == \"hi\"'", timeout=60
+            )
             device.shutdown()
             device.start()
             device.wait_for_unit("weft-pump.service")

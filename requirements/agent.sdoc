@@ -476,4 +476,43 @@ Privilege separation (weft-design docs/20 §1): the process that talks to the ne
 <<<
 SATISFIES: SYS-003, SYS-021
 
+[REQUIREMENT]
+UID: AGT-032
+STATUS: Active
+VERIFICATION: Test
+TITLE: Sync links are mutual TLS
+STATEMENT: >>>
+When the sync process is given a CA, its certificate and key, every Zenoh link shall be mutual TLS: both sides shall present a certificate issued by that CA, a connecting node shall check the name it connected to against the other side's certificate, links shall close when a certificate expires, and any endpoint other than tls/ shall be refused at start.
+<<<
+RATIONALE: >>>
+Transport peers are authenticated per node identity (T5, weft-design docs/15 §1) so the transport can later restrict who publishes what (T6); trust in documents never depends on it.
+<<<
+SATISFIES: SYS-034
+
+[REQUIREMENT]
+UID: AGT-033
+STATUS: Active
+VERIFICATION: Test
+TITLE: Reported state over the network
+STATEMENT: >>>
+The sync process shall publish the decider's report on the node's reported-state key when it changes and at least once a minute; a node that collects reports shall store the latest JSON object per other node, and never its own.
+<<<
+RATIONALE: >>>
+Operators and site services see each device's state without visiting it (weft-design docs/15 §3.1, reported state: last value per device).
+<<<
+SATISFIES: SYS-008
+
+[REQUIREMENT]
+UID: AGT-034
+STATUS: Active
+VERIFICATION: Test
+TITLE: Apps read their configuration from /config
+STATEMENT: >>>
+An app run through Podman shall see its effective configuration, read-only, as /config/config.json (an empty object when it has none); when the configuration changes, a running app shall be restarted to read it.
+<<<
+RATIONALE: >>>
+Configuration is part of the signed desired state (weft-design docs/08 Lifecycle); apps should not need to know weft to read it.
+<<<
+SATISFIES: SYS-052
+
 [[/SECTION]]

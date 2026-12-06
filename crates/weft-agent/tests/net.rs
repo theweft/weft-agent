@@ -60,6 +60,8 @@ impl Node {
             documents: self.dir.join("documents"),
             report: self.dir.join("outbox/report.json"),
             inbox: self.dir.join("net-inbox"),
+            // Every test node collects; a node never stores its own report.
+            reports: Some(self.dir.join("reports")),
         }
     }
 
@@ -92,6 +94,7 @@ async fn start(node: &Node, name: &str, listen: Option<u16>, connect: Option<u16
         limits: weft_sync::Limits::DEFAULT,
     };
     let keys = SyncProcess::<ZenohTransport>::keys(&config).unwrap();
+    let patterns = SyncProcess::<ZenohTransport>::patterns(&config, &node.paths()).unwrap();
     let endpoint = |p: Option<u16>| {
         p.map(|p| vec![format!("tcp/127.0.0.1:{p}")])
             .unwrap_or_default()
@@ -102,8 +105,10 @@ async fn start(node: &Node, name: &str, listen: Option<u16>, connect: Option<u16
             listen: endpoint(listen),
             connect: endpoint(connect),
             multicast_scouting: false,
+            tls: None,
         },
         &keys,
+        &patterns,
     )
     .await
     .unwrap();
@@ -123,7 +128,7 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// @relation(AGT-031, scope=function)
+/// @relation(AGT-031, AGT-033, scope=function)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_verified_documents_spread_and_the_inbox_is_cleaned() {
     let root = key(1);
@@ -169,6 +174,18 @@ async fn only_verified_documents_spread_and_the_inbox_is_cleaned() {
     device.store(&deploy);
     device.report(&[&fleet, &deploy], &[]);
     wait_for("the inbox to be cleaned", || device.inbox().is_empty()).await;
+
+    // Reported state: the device's latest report reaches the gateway; nobody stores its own.
+    let reports = gateway.dir.join("reports");
+    let device_report = || -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(reports.join("device.json")).ok()?).ok()
+    };
+    wait_for("the device's report at the gateway", || {
+        device_report().is_some_and(|r| r["shareable"].as_array().is_some_and(|s| s.len() == 2))
+    })
+    .await;
+    assert!(!reports.join("gateway.json").exists());
+    assert!(!device.dir.join("reports/device.json").exists());
 }
 
 #[test]

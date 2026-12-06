@@ -23,6 +23,8 @@ use weft_executor::podman::{Podman, PodmanConfig, loaded_image, unit_file, unit_
 use weft_verifier::cbor::{self, Value};
 use weft_verifier::crypto::sha256;
 
+const CONFIG_DIR: &str = "/var/lib/weft/apps/config/pump";
+
 fn grants(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -30,7 +32,13 @@ fn grants(items: &[&str]) -> Vec<String> {
 /// @relation(AGT-029, scope=function)
 #[test]
 fn without_grants_the_app_is_sandboxed() {
-    let unit = unit_file("pump", "localhost/weft/pump:abc", &[]).unwrap();
+    let unit = unit_file(
+        "pump",
+        "localhost/weft/pump:abc",
+        &[],
+        std::path::Path::new(CONFIG_DIR),
+    )
+    .unwrap();
     for line in [
         "Image=localhost/weft/pump:abc",
         "ContainerName=weft-pump",
@@ -39,6 +47,7 @@ fn without_grants_the_app_is_sandboxed() {
         "NoNewPrivileges=true",
         "DropCapability=all",
         "Network=none",
+        "Volume=/var/lib/weft/apps/config/pump:/config:ro",
         "Restart=on-failure",
         "WantedBy=multi-user.target",
     ] {
@@ -61,6 +70,7 @@ fn grants_widen_the_sandbox_within_their_tier() {
             "raw:cap=CAP_SYS_TIME",
             "raw:network=host",
         ]),
+        std::path::Path::new(CONFIG_DIR),
     )
     .unwrap();
     for line in [
@@ -74,7 +84,15 @@ fn grants_widen_the_sandbox_within_their_tier() {
     }
     assert!(!unit.contains("Network=none"));
     // Tier 1 is enough for a volume.
-    assert!(unit_file("pump", "img", &grants(&["tier:1", "vol:data"])).is_ok());
+    assert!(
+        unit_file(
+            "pump",
+            "img",
+            &grants(&["tier:1", "vol:data"]),
+            std::path::Path::new(CONFIG_DIR)
+        )
+        .is_ok()
+    );
 }
 
 /// The tier is the ceiling the deployer was allowed to grant: above it, nothing runs.
@@ -91,7 +109,8 @@ fn grants_above_the_granted_tier_fail_closed() {
         (&["tier:3"][..], "`tier:3` is not supported"),
         (&["tier:two"][..], "is not supported"),
     ] {
-        let err = unit_file("pump", "img", &grants(gs)).unwrap_err();
+        let err =
+            unit_file("pump", "img", &grants(gs), std::path::Path::new(CONFIG_DIR)).unwrap_err();
         assert!(err.0.contains(why), "{gs:?}: {err:?}");
     }
 }
@@ -119,7 +138,10 @@ fn unknown_or_malformed_grants_fail_closed() {
     ] {
         let mut gs = grants(&["tier:2"]);
         gs.push(g.to_owned());
-        assert!(unit_file("pump", "img", &gs).is_err(), "{g:?} was accepted");
+        assert!(
+            unit_file("pump", "img", &gs, std::path::Path::new(CONFIG_DIR)).is_err(),
+            "{g:?} was accepted"
+        );
     }
 }
 
@@ -212,6 +234,8 @@ esac
                 prefix: "app/".into(),
                 start_timeout: Duration::from_secs(2),
                 healthy_after: Duration::from_millis(300),
+                weft_config: self.dir.join("weft-config"),
+                config_root: self.dir.join("app-config"),
             },
             ArtifactStore::new(HostFs, self.dir.join("artifacts"), 1 << 20),
         )
@@ -439,4 +463,61 @@ fn refused_grants_and_names_start_nothing() {
     );
     assert_eq!(host.calls("podman"), 0);
     assert_eq!(host.calls("systemctl"), 0);
+}
+
+/// The app's configuration is mounted from its own directory: copied on install, updated when
+/// it changes, and a running app is restarted to read it (only when it really changed).
+/// @relation(AGT-034, scope=function)
+#[test]
+fn configuration_reaches_the_app() {
+    let _serial = serial();
+    let host = Host::new("config");
+    let mut podman = host.backend();
+    let weft = host.dir.join("weft-config/app");
+    std::fs::create_dir_all(&weft).unwrap();
+    std::fs::write(weft.join("pump.json"), "{\"rate\": 5}\n").unwrap();
+    let mounted = host.dir.join("app-config/pump/config.json");
+
+    let v1 = Host::archive(&podman, b"image v1");
+    podman
+        .install("app/pump", &v1, &[], &Policy::default(), &OPEN)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&mounted).unwrap(),
+        "{\"rate\": 5}\n"
+    );
+    let unit = host.unit("pump").unwrap();
+    let volume = format!(
+        "Volume={}:/config:ro",
+        host.dir.join("app-config/pump").display()
+    );
+    assert!(unit.lines().any(|l| l == volume), "{unit}");
+
+    let restarts = host.calls("systemctl restart");
+    podman.config_changed("app/pump").unwrap();
+    assert_eq!(
+        host.calls("systemctl restart"),
+        restarts,
+        "unchanged: no restart"
+    );
+
+    std::fs::write(weft.join("pump.json"), "{\"rate\": 7}\n").unwrap();
+    podman.config_changed("app/pump").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&mounted).unwrap(),
+        "{\"rate\": 7}\n"
+    );
+    assert_eq!(host.calls("systemctl restart"), restarts + 1);
+
+    // An app without configuration still gets the directory, with an empty object.
+    let host = Host::new("config-none");
+    let mut podman = host.backend();
+    let v1 = Host::archive(&podman, b"image v1");
+    podman
+        .install("app/pump", &v1, &[], &Policy::default(), &OPEN)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(host.dir.join("app-config/pump/config.json")).unwrap(),
+        "{}\n"
+    );
 }

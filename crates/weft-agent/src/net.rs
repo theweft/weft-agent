@@ -18,6 +18,12 @@
 //! Network inbox files are deleted once the decider has stored or quarantined them. The process
 //! needs read access to the decider's state directory and write access to the network inbox,
 //! nothing else.
+//!
+//! **Reported state** (docs/15 §3.1): the decider's report goes out on
+//! `weft/{tenant}/{node}/state/reported` when it changes, and at least every
+//! [`REPORT_HEARTBEAT`]. A node that collects reports (a gateway, site services) stores the latest
+//! one per node as `<dir>/<node>.json`. Reports are unsigned and informational: until transport
+//! ACLs (T6) bind keys to identities, any authenticated node could publish under another name.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -25,7 +31,7 @@ use std::time::Duration;
 
 use weft_decider::{StdFs, write_atomic};
 use weft_sync::{Limits, Message, Outgoing, Sync, Target};
-use weft_transport::{Key, Transport, TransportError};
+use weft_transport::{Key, KeyPattern, MAX_SEGMENT, Transport, TransportError};
 
 use crate::storage::scan_inbox;
 use crate::{NodeError, hex, sync_keys};
@@ -39,7 +45,13 @@ pub struct SyncPaths {
     pub report: PathBuf,
     /// The network inbox (written; the decider reads it).
     pub inbox: PathBuf,
+    /// Where to store other nodes' reports, if this node collects them.
+    pub reports: Option<PathBuf>,
 }
+
+/// The report is published at least this often, so a collector that started later or lost a
+/// message catches up.
+pub const REPORT_HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// What the decider's report says about documents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -108,6 +120,8 @@ pub struct SyncProcess<T> {
     sync: Sync,
     /// Digests whose network inbox file was written and not yet cleaned up.
     delivered: BTreeSet<[u8; 32]>,
+    /// The report last published and when.
+    published: Option<([u8; 32], tokio::time::Instant)>,
 }
 
 impl<T: Transport> SyncProcess<T> {
@@ -120,6 +134,87 @@ impl<T: Transport> SyncProcess<T> {
             transport,
             sync,
             delivered: BTreeSet::new(),
+            published: None,
+        }
+    }
+
+    /// The pattern of other nodes' reports, when this node collects them.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Key`] if the tenant is not a valid key segment.
+    pub fn patterns(config: &SyncConfig, paths: &SyncPaths) -> Result<Vec<KeyPattern>, NodeError> {
+        if paths.reports.is_none() {
+            return Ok(Vec::new());
+        }
+        let pattern = KeyPattern::new(&format!("weft/{}/*/state/reported", config.tenant))
+            .map_err(NodeError::Key)?;
+        Ok(vec![pattern])
+    }
+
+    fn report_key(&self) -> Option<Key> {
+        Key::new(&format!(
+            "weft/{}/{}/state/reported",
+            self.config.tenant, self.config.name
+        ))
+        .ok()
+    }
+
+    /// Publishes the decider's report (compact JSON) when it changed or the heartbeat is due.
+    ///
+    /// @relation(AGT-033, scope=function)
+    async fn publish_report(&mut self, report: &[u8]) -> Result<(), NodeError> {
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(report) else {
+            return Ok(());
+        };
+        let compact = json.to_string().into_bytes();
+        let digest = weft_verifier::crypto::sha256(&compact);
+        let now = tokio::time::Instant::now();
+        let due = match self.published {
+            Some((last, at)) => last != digest || now.duration_since(at) >= REPORT_HEARTBEAT,
+            None => true,
+        };
+        let Some(key) = self.report_key() else {
+            return Ok(());
+        };
+        if !due {
+            return Ok(());
+        }
+        match self.transport.publish(&key, &compact).await {
+            Ok(()) => self.published = Some((digest, now)),
+            Err(e @ TransportError::Closed) => return Err(NodeError::Transport(e)),
+            Err(e) => eprintln!("weft-agent sync: publishing the report: {e}"),
+        }
+        Ok(())
+    }
+
+    /// Stores another node's report, when this node collects them: only a JSON object, under
+    /// the node name from the key.
+    ///
+    /// @relation(AGT-033, scope=function)
+    fn collect(&self, key: &Key, payload: &[u8]) {
+        let Some(dir) = &self.paths.reports else {
+            return;
+        };
+        let mut segments = key.as_str().split('/');
+        let (Some("weft"), Some(_tenant), Some(node)) =
+            (segments.next(), segments.next(), segments.next())
+        else {
+            return;
+        };
+        if node == self.config.name || node.len() > MAX_SEGMENT {
+            return;
+        }
+        let is_object =
+            serde_json::from_slice::<serde_json::Value>(payload).is_ok_and(|v| v.is_object());
+        if !is_object {
+            return;
+        }
+        let path = dir.join(format!("{node}.json"));
+        if let Err(e) =
+            std::fs::create_dir_all(dir).and_then(|()| write_atomic(&StdFs, &path, payload))
+        {
+            eprintln!("weft-agent sync: {}: {e}", path.display());
         }
     }
 
@@ -183,6 +278,7 @@ impl<T: Transport> SyncProcess<T> {
             self.sync.insert(bytes);
         }
         let report = std::fs::read(&self.paths.report).unwrap_or_default();
+        self.publish_report(&report).await?;
         let v = verdicts(&report);
         self.sync.quarantine(&v.quarantined);
         let forward = self.sync.promote(&v.shareable);
@@ -218,6 +314,7 @@ impl<T: Transport> SyncProcess<T> {
     /// @relation(AGT-031, scope=function)
     pub async fn run(mut self) -> Result<(), NodeError> {
         Self::keys(&self.config)?;
+        let reports = Self::patterns(&self.config, &self.paths)?;
         std::fs::create_dir_all(&self.paths.inbox).map_err(|e| {
             NodeError::Transport(TransportError::Io(format!(
                 "{}: {e}",
@@ -236,6 +333,9 @@ impl<T: Transport> SyncProcess<T> {
             tokio::select! {
                 biased;
                 received = self.transport.recv() => match received {
+                    Ok((key, payload)) if reports.iter().any(|p| p.matches(&key)) => {
+                        self.collect(&key, &payload);
+                    }
                     Ok((_, payload)) => {
                         if let Some(message) = Message::decode(&payload, &self.config.limits) {
                             let (replies, new) = self.sync.on_message(message);

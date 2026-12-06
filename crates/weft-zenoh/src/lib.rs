@@ -11,13 +11,18 @@
 //!   weft's (document sync, signatures).
 //! - **Untrusted input:** samples on keys that are not valid weft keys, or larger than
 //!   [`MAX_PAYLOAD`], are dropped before anyone sees them.
-//! - **Links:** TCP and TLS only (`tcp/host:port`, `tls/host:port`). Peers are not
-//!   authenticated yet (T5, mutual TLS, is next); trust never depends on the link.
+//! - **Links:** TCP and TLS only (`tcp/host:port`, `tls/host:port`).
+//! - **Authenticated peers (T5):** with [`Tls`] every link is mutual TLS: both sides present a
+//!   certificate from the tenant's CA, and a connecting node checks the name it dialled against
+//!   the other side's certificate. Then only `tls/` endpoints are accepted, so a configuration
+//!   cannot fall back to an unauthenticated link, and links close when a certificate expires.
+//!   Authentication decides who may talk (and later, through ACLs, about which keys); it never
+//!   decides what is trusted: documents are verified end to end either way.
 
 use std::fmt;
 
 use tokio::sync::{Mutex, mpsc};
-use weft_transport::{Key, MAX_PAYLOAD, Transport, TransportError};
+use weft_transport::{Key, KeyPattern, MAX_PAYLOAD, Transport, TransportError};
 use zenoh::Wait as _;
 
 /// Messages queued for [`Transport::recv`]; more are dropped (best effort).
@@ -55,6 +60,19 @@ pub struct ZenohConfig {
     pub connect: Vec<String>,
     /// Find peers by multicast on the local network (off: only the endpoints above).
     pub multicast_scouting: bool,
+    /// Mutual TLS on every link; `None` allows plain TCP (development, closed networks).
+    pub tls: Option<Tls>,
+}
+
+/// This node's TLS identity, PEM files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tls {
+    /// The CA that issues every node's certificate in this tenant (or site).
+    pub ca: std::path::PathBuf,
+    /// This node's certificate (its chain up to, not including, the CA).
+    pub certificate: std::path::PathBuf,
+    /// This node's private key.
+    pub key: std::path::PathBuf,
 }
 
 /// Why the transport could not start.
@@ -69,15 +87,19 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
+fn json_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn json_strings(items: &[String]) -> String {
-    let quoted: Vec<String> = items
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
+    let quoted: Vec<String> = items.iter().map(|s| json_string(s)).collect();
     format!("[{}]", quoted.join(","))
 }
 
 impl ZenohConfig {
+    /// The Zenoh configuration; with [`Tls`], mutual TLS on every link and only `tls/` endpoints.
+    ///
+    /// @relation(AGT-032, scope=function)
     fn to_zenoh(&self) -> Result<zenoh::Config, OpenError> {
         let mut config = zenoh::Config::default();
         let set = |c: &mut zenoh::Config, key: &str, value: String| {
@@ -96,6 +118,36 @@ impl ZenohConfig {
             "scouting/multicast/enabled",
             self.multicast_scouting.to_string(),
         )?;
+        if let Some(tls) = &self.tls {
+            if let Some(plain) = self
+                .listen
+                .iter()
+                .chain(&self.connect)
+                .find(|e| !e.starts_with("tls/"))
+            {
+                return Err(OpenError(format!(
+                    "endpoint {plain}: with TLS every endpoint must be tls/..."
+                )));
+            }
+            for file in [&tls.ca, &tls.certificate, &tls.key] {
+                if !file.is_file() {
+                    return Err(OpenError(format!("{} is missing", file.display())));
+                }
+            }
+            let path = |p: &std::path::Path| json_string(&p.to_string_lossy());
+            for (key, value) in [
+                ("root_ca_certificate", path(&tls.ca)),
+                ("listen_certificate", path(&tls.certificate)),
+                ("listen_private_key", path(&tls.key)),
+                ("connect_certificate", path(&tls.certificate)),
+                ("connect_private_key", path(&tls.key)),
+                ("enable_mtls", "true".into()),
+                ("verify_name_on_connect", "true".into()),
+                ("close_link_on_expiration", "true".into()),
+            ] {
+                set(&mut config, &format!("transport/link/tls/{key}"), value)?;
+            }
+        }
         // No compression: Zenoh's LZ4 decoder (lz4_flex 0.10) has an open advisory
         // (RUSTSEC-2026-0041); without it no peer can make this node decompress anything.
         set(
@@ -116,7 +168,8 @@ pub struct ZenohTransport {
 }
 
 impl ZenohTransport {
-    /// Opens a session and subscribes to `keys` (each with everything below it).
+    /// Opens a session and subscribes to `keys` (each with everything below it) and to
+    /// `patterns` (exactly what they match).
     ///
     /// # Errors
     ///
@@ -124,32 +177,38 @@ impl ZenohTransport {
     /// the listen port is taken).
     ///
     /// @relation(AGT-030, scope=function)
-    pub async fn open(config: &ZenohConfig, keys: &[Key]) -> Result<Self, OpenError> {
+    pub async fn open(
+        config: &ZenohConfig,
+        keys: &[Key],
+        patterns: &[KeyPattern],
+    ) -> Result<Self, OpenError> {
         let session = zenoh::open(config.to_zenoh()?)
             .await
             .map_err(|e| OpenError(e.to_string()))?;
         let (tx, rx) = mpsc::channel(QUEUE);
         let mut subscribers = Vec::new();
-        for key in keys {
-            for expr in [key.as_str().to_owned(), format!("{key}/**")] {
-                let tx = tx.clone();
-                let subscriber = session
-                    .declare_subscriber(expr)
-                    .callback(move |sample| {
-                        let Ok(key) = Key::new(sample.key_expr().as_str()) else {
-                            return;
-                        };
-                        let payload = sample.payload().to_bytes();
-                        if payload.len() > MAX_PAYLOAD {
-                            return;
-                        }
-                        // Full: dropped, as best effort allows.
-                        let _ = tx.try_send((key, payload.into_owned()));
-                    })
-                    .await
-                    .map_err(|e| OpenError(e.to_string()))?;
-                subscribers.push(subscriber);
-            }
+        let exprs = keys
+            .iter()
+            .flat_map(|k| [k.as_str().to_owned(), format!("{k}/**")])
+            .chain(patterns.iter().map(|p| p.as_str().to_owned()));
+        for expr in exprs {
+            let tx = tx.clone();
+            let subscriber = session
+                .declare_subscriber(expr)
+                .callback(move |sample| {
+                    let Ok(key) = Key::new(sample.key_expr().as_str()) else {
+                        return;
+                    };
+                    let payload = sample.payload().to_bytes();
+                    if payload.len() > MAX_PAYLOAD {
+                        return;
+                    }
+                    // Full: dropped, as best effort allows.
+                    let _ = tx.try_send((key, payload.into_owned()));
+                })
+                .await
+                .map_err(|e| OpenError(e.to_string()))?;
+            subscribers.push(subscriber);
         }
         Ok(Self {
             session,

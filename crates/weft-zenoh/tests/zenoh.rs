@@ -27,6 +27,7 @@ fn peer(listen: Option<u16>, connect: Option<u16>) -> ZenohConfig {
             .map(|p| vec![format!("tcp/127.0.0.1:{p}")])
             .unwrap_or_default(),
         multicast_scouting: false,
+        tls: None,
     }
 }
 
@@ -53,10 +54,10 @@ async fn subscribed_keys_arrive_others_do_not() {
     let port = free_port();
     let all = Key::new("weft/acme/sync/all").unwrap();
     let to_b = Key::new("weft/acme/sync/to/b").unwrap();
-    let a = ZenohTransport::open(&peer(Some(port), None), std::slice::from_ref(&all))
+    let a = ZenohTransport::open(&peer(Some(port), None), std::slice::from_ref(&all), &[])
         .await
         .unwrap();
-    let b = ZenohTransport::open(&peer(None, Some(port)), &[all.clone(), to_b.clone()])
+    let b = ZenohTransport::open(&peer(None, Some(port)), &[all.clone(), to_b.clone()], &[])
         .await
         .unwrap();
     assert_ne!(a.id(), b.id());

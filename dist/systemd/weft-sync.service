@@ -18,8 +18,9 @@ ExecStart=/usr/bin/weft-agent sync --state-dir /var/lib/weft --net-inbox /var/li
 EnvironmentFile=/etc/weft/sync.env
 User=weft
 Group=weft
-# The decider's state stays read-only here; only the network inbox is writable.
-StateDirectory=weft/net-inbox
+# The decider's state stays read-only here; writable are only the network inbox and, for nodes
+# that collect other nodes' reports (--collect-reports /var/lib/weft-reports), that directory.
+StateDirectory=weft/net-inbox weft-reports
 StateDirectoryMode=0700
 
 NoNewPrivileges=yes
